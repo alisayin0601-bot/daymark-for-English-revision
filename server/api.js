@@ -8,8 +8,6 @@ const {
   normalizeEmail,
   isValidEmail,
   isValidLevel,
-  scryptHash,
-  verifyPassword,
   clamp,
   roundHalf,
   parseJSON,
@@ -79,8 +77,13 @@ const {
 const {
   createSession,
   destroySession,
-  publicUser
+  publicUser,
+  ensureLocalUser,
+  seedTokens,
+  invalidateTokens
 } = require("./session");
+const supabase = require("./supabase");
+const sync = require("./sync");
 const {
   ok,
   fail,
@@ -98,6 +101,8 @@ const VOCAB_RATINGS = new Set(["again", "good", "easy"]);
 
 const authAttempts = new Map();
 const aiUserUsage = new Map();
+const liveSessions = new Map(); // localUserId -> { user, sb }, used to flush on shutdown
+const syncErrors = new Map(); // localUserId -> last pull error, surfaced on bootstrap
 const aiGlobal = { date: dayKey(), count: 0 };
 const AI_PER_USER_HOUR = clamp(Number(process.env.AI_REQUESTS_PER_HOUR) || 24, 3, 200);
 const AI_GLOBAL_DAY = clamp(Number(process.env.AI_DAILY_LIMIT) || 150, 10, 10_000);
@@ -561,8 +566,10 @@ async function handleStatus(req, res) {
     aiConfigured: aiConfigured(),
     aiModel: aiConfigured() ? aiProviderInfo().model : null,
     aiProvider: aiConfigured() ? aiProviderInfo().provider : null,
+    supabaseConfigured: supabase.configured(),
+    storage: supabase.configured() ? "supabase" : "local-only",
     serverDate: dayKey(),
-    version: 1
+    version: 2
   });
 }
 
@@ -577,7 +584,38 @@ function summaryWithToday(user, base = getSummary(user.id)) {
   };
 }
 
-async function handleSignup(req, res, ctx) {
+// ---------------------------------------------------------------------------
+// Supabase sync helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Pull the signed-in user's documents before anything reads local SQLite.
+ *
+ * The result is cached for a short window so a page that fires several
+ * requests at once only pulls once.
+ */
+async function pullForUser(user, sb, { force = false } = {}) {
+  if (!user || !sb?.accessToken) return { pulled: 0, modules: [] };
+  if (!force && !sync.needsPull(user.id)) return { pulled: 0, modules: [] };
+  try {
+    const result = await sync.pullUser(user, sb);
+    return result;
+  } catch (error) {
+    sync.markPullResult(user.id, false);
+    throw error;
+  }
+}
+
+function supabaseUnavailable(res) {
+  return fail(
+    res,
+    503,
+    "Supabase is not configured on this server. Add SUPABASE_URL and SUPABASE_ANON_KEY to .env, then restart.",
+    "SUPABASE_NOT_CONFIGURED"
+  );
+}
+
+async function handleSignup(req, res) {
   const body = await readJson(req);
   const name = sanitizeText(body.name, 60);
   const email = normalizeEmail(body.email);
@@ -587,27 +625,42 @@ async function handleSignup(req, res, ctx) {
   if (!isValidEmail(email)) return fail(res, 400, "Please enter a valid email address.");
   if (password.length < 8) return fail(res, 400, "Your password needs at least 8 characters.");
   if (password.length > 128) return fail(res, 400, "That password is too long.");
-
-  const existing = db().prepare("SELECT id FROM users WHERE email = ?").get(email);
-  if (existing) return fail(res, 409, "An account with that email already exists. Try logging in instead.");
   if (!authRateLimit(`signup:${clientIp(req)}`, 20, 3_600_000)) {
     return fail(res, 429, "Too many account attempts. Please try again later.");
   }
-  const userId = (() => {
-    const now = nowMs();
-    const result = db()
-      .prepare(
-        "INSERT INTO users (name, email, password_hash, level, is_guest, streak_count, last_active_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, NULL, ?, ?)"
-      )
-      .run(name, email, scryptHash(password), level, now, now);
-    return Number(result.lastInsertRowid);
-  })();
-  createSession(req, res, userId);
+  if (!supabase.configured()) return supabaseUnavailable(res);
+
+  let result;
+  try {
+    result = await supabase.signUp({ email, password, name, level });
+  } catch (error) {
+    const status = error.status === 429 ? 429 : error.status === 409 ? 409 : 400;
+    return fail(res, status, error.message, error.code);
+  }
+
+  // "Confirm email" is on: GoTrue created the account but issued no session.
+  if (result.needsConfirmation) {
+    return ok(res, { user: null, needsConfirmation: true, email }, 201);
+  }
+
+  const localUser = ensureLocalUser(result.user);
+  if (!localUser) return fail(res, 409, "That email is already linked to another Daymark account.");
+  seedTokens(result.user.id, result.session);
+  createSession(req, res, {
+    sbUserId: result.user.id,
+    refreshToken: result.session.refreshToken
+  });
+
+  const sb = { userId: result.user.id, accessToken: result.session.accessToken };
+  await pullForUser(localUser, sb, { force: true }).catch((error) => {
+    console.warn("[sync] first pull failed:", error?.message || error);
+  });
+  const fresh = freshUser(localUser.id);
   return ok(
     res,
     {
-      user: publicUser(freshUser(userId), { includeEmail: true }),
-      summary: summaryWithToday(freshUser(userId))
+      user: publicUser(fresh, { includeEmail: true }),
+      summary: summaryWithToday(fresh)
     },
     201
   );
@@ -622,37 +675,72 @@ async function handleSignin(req, res) {
   if (!authRateLimit(ipKey, 30, 900_000)) {
     return fail(res, 429, "Too many sign-in attempts. Please wait a few minutes and try again.");
   }
-  const user = db().prepare("SELECT * FROM users WHERE email = ?").get(email);
-  if (!user || !verifyPassword(password, user.password_hash)) {
-    return fail(res, 401, "That email and password do not match an account.");
+  if (!supabase.configured()) return supabaseUnavailable(res);
+
+  let result;
+  try {
+    result = await supabase.signIn({ email, password });
+  } catch (error) {
+    const status =
+      error.status === 429 ? 429 : error.code === "invalid_credentials" || error.status === 401 ? 401 : 400;
+    return fail(res, status, error.message, error.code);
   }
   resetAuthRateLimit(ipKey);
-  createSession(req, res, user.id);
+
+  const localUser = ensureLocalUser(result.user);
+  if (!localUser) return fail(res, 409, "That email is already linked to another Daymark account.");
+
+  seedTokens(result.user.id, result.session);
+  createSession(req, res, {
+    sbUserId: result.user.id,
+    refreshToken: result.session.refreshToken
+  });
+
+  const sb = { userId: result.user.id, accessToken: result.session.accessToken };
+  try {
+    await pullForUser(localUser, sb, { force: true });
+  } catch (error) {
+    // Local data still works; the next bootstrap retries the pull.
+    console.warn("[sync] pull after sign-in failed:", error?.message || error);
+  }
+  const fresh = freshUser(localUser.id);
   return ok(res, {
-    user: publicUser(user, { includeEmail: true }),
-    summary: summaryWithToday(user)
+    user: publicUser(fresh, { includeEmail: true }),
+    summary: summaryWithToday(fresh)
   });
 }
 
-async function handleSignout(req, res) {
+async function handleSignout(req, res, ctx) {
+  if (ctx?.user && ctx?.sb?.accessToken) {
+    await sync.flushPending(ctx.user, ctx.sb).catch(() => {});
+  }
+  if (ctx?.sb?.userId) {
+    invalidateTokens(ctx.sb.userId);
+    sync.forgetUser(ctx.user?.id);
+  }
   destroySession(req, res);
   return ok(res, { signedOut: true });
 }
 
 async function handleSession(req, res, ctx) {
-  if (!ctx.user) return ok(res, { user: null });
+  if (!ctx.user) {
+    return ok(res, { user: null, supabaseConfigured: supabase.configured() });
+  }
   const user = freshUser(ctx.user.id);
   return ok(res, { user: publicUser(user, { includeEmail: true }), summary: summaryWithToday(user) });
 }
 
 async function handleBootstrap(req, res, ctx) {
   const user = freshUser(ctx.user.id);
+  const syncWarning = syncErrors.get(ctx.user.id) || null;
+  syncErrors.delete(ctx.user.id);
   return ok(res, {
     user: publicUser(user, { includeEmail: true }),
     summary: summaryWithToday(user),
     aiConfigured: aiConfigured(),
     aiModel: aiConfigured() ? aiProviderInfo().model : null,
-    aiProvider: aiConfigured() ? aiProviderInfo().provider : null
+    aiProvider: aiConfigured() ? aiProviderInfo().provider : null,
+    syncWarning
   });
 }
 
@@ -669,7 +757,14 @@ async function handlePatchMe(req, res, ctx) {
     nowMs(),
     ctx.user.id
   );
-  return ok(res, { user: publicUser(user, { includeEmail: true }), summary: summaryWithToday(user) });
+  // Keep user_metadata in step so a new device restores the same profile.
+  if (ctx.sb?.accessToken && supabase.configured()) {
+    supabase.updateUser(ctx.sb.accessToken, { name, level }).catch((error) => {
+      console.warn("[sync] could not update user metadata:", error?.message || error);
+    });
+  }
+  const fresh = freshUser(ctx.user.id);
+  return ok(res, { user: publicUser(fresh, { includeEmail: true }), summary: summaryWithToday(fresh) });
 }
 
 async function handleSummary(req, res, ctx) {
@@ -1760,11 +1855,26 @@ route("GET", /^\/api\/listening\/history$/, handleListeningHistory);
 route("POST", /^\/api\/listening\/attempt$/, handleListeningAttempt);
 route("GET", /^\/api\/dictionary$/, handleDictionary);
 
-async function handleApi(req, res, url, user) {
+async function handleApi(req, res, url, session) {
+  const user = session?.user || null;
+  const sb = session?.sb || null;
   if (!sameOrigin(req)) {
     return fail(res, 403, "Cross-site request blocked.");
   }
+  if (user && sb?.accessToken) liveSessions.set(user.id, { user, sb });
   const pathname = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+
+  // Make sure the local working copy is in step with Supabase before a handler
+  // reads it. Cached for a short window, so a burst of requests pulls once.
+  if (user && sb?.accessToken && !pathname.startsWith("/api/auth/") && sync.needsPull(user.id)) {
+    try {
+      await sync.pullUser(user, sb);
+    } catch (error) {
+      sync.markPullResult(user.id, false);
+      syncErrors.set(user.id, { message: error.message, code: error.code || "SUPABASE_ERROR" });
+      console.warn("[sync] pull failed:", error?.message || error);
+    }
+  }
   for (const entry of routes) {
     if (entry.method !== req.method) continue;
     const match = entry.pattern.exec(pathname);
@@ -1773,9 +1883,21 @@ async function handleApi(req, res, url, user) {
       return fail(res, 401, "Please sign in to continue.", "AUTH_REQUIRED");
     }
     try {
-      await entry.handler(req, res, { user, params: match.groups || {}, url });
+      await entry.handler(req, res, { user, sb, params: match.groups || {}, url });
     } catch (error) {
+      if (
+        error?.code === "SUPABASE_NOT_CONFIGURED" ||
+        error?.code === "DAYMARK_TABLE_MISSING" ||
+        error?.code === "DAYMARK_TABLE_FORBIDDEN"
+      ) {
+        return fail(res, 503, error.message, error.code);
+      }
       failFromError(res, error);
+    }
+    // Any authenticated non-auth request may have changed local rows; mirror
+    // them to Supabase shortly after the response is sent.
+    if (user && sb?.accessToken && !pathname.startsWith("/api/auth/")) {
+      sync.schedulePush(user, sb);
     }
     return true;
   }
@@ -1786,5 +1908,20 @@ async function handleApi(req, res, url, user) {
   return false;
 }
 
-module.exports = { handleApi, aiQuota, AI_GLOBAL_DAY };
+/** Push any queued changes before the process exits. */
+async function flushAllSessions() {
+  const pending = [...liveSessions.values()].slice(0, 200);
+  for (const { user, sb } of pending) {
+    try {
+      await sync.flushPending(user, sb);
+    } catch (error) {
+      console.warn("[sync] shutdown flush failed:", error?.message || error);
+    }
+  }
+  if (liveSessions.size > 500) {
+    for (const key of [...liveSessions.keys()].slice(0, liveSessions.size - 500)) liveSessions.delete(key);
+  }
+}
+
+module.exports = { handleApi, aiQuota, AI_GLOBAL_DAY, flushAllSessions };
 

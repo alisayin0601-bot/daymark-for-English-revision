@@ -33,6 +33,9 @@ function migrateSchema() {
   ensureColumn("users", "points", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn("users", "daily_goal", "INTEGER NOT NULL DEFAULT 3");
   ensureColumn("users", "active_reading_article_id", "INTEGER");
+  // Supabase identity. Local rows mirror an auth.users row so that per-user
+  // data can be isolated by the Supabase UUID instead of a local integer.
+  ensureColumn("users", "sb_user_id", "TEXT");
   ensureColumn("daily_tasks", "kind", "TEXT NOT NULL DEFAULT 'practice'");
   ensureColumn("vocabulary", "book_id", "INTEGER REFERENCES word_books(id) ON DELETE CASCADE");
   ensureColumn("vocabulary", "meaning_zh", "TEXT");
@@ -46,6 +49,7 @@ function migrateSchema() {
   ensureColumn("mistakes", "memory_done_at", "INTEGER");
   db.exec("CREATE INDEX IF NOT EXISTS idx_vocab_book ON vocabulary(book_id, created_at DESC);");
   db.exec("CREATE INDEX IF NOT EXISTS idx_mistakes_review ON mistakes(user_id, status, next_review_at);");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_sb_user_id ON users(sb_user_id) WHERE sb_user_id IS NOT NULL;");
 }
 
 const SCHEMA = `
