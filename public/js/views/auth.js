@@ -54,6 +54,22 @@ function formContent(mode) {
   </div>`;
 }
 
+const CONFIRM_TEMPLATE = (email) => `<div class="auth-modal auth-modal--confirm">
+    <div class="auth-confirm">
+      <div class="auth-confirm__icon" aria-hidden="true">✉</div>
+      <h3 class="auth-confirm__title">${L("Confirm your email", "请确认你的邮箱")}</h3>
+      <p class="auth-confirm__text">${L(
+        `We sent a confirmation link to <strong>${escapeHTML(email)}</strong>. Open it, then come back here and log in.`,
+        `我们已经把确认链接发到 <strong>${escapeHTML(email)}</strong>。点开链接后，回到这里登录即可。`
+      )}</p>
+      <p class="auth-confirm__hint">${L(
+        "Nothing arrived? Check the spam folder, or wait a minute and try signing up again.",
+        "没收到？检查一下垃圾邮件，或者等一分钟再重新注册。"
+      )}</p>
+      <button class="btn btn--primary btn--full" type="button" data-auth-switch="signin">${L("Go to log in", "去登录")}</button>
+    </div>
+  </div>`;
+
 export function openAuthModal(mode = "signin", { onSuccess } = {}) {
   let currentMode = mode === "signup" ? "signup" : "signin";
   const modal = openModal({
@@ -80,6 +96,17 @@ export function openAuthModal(mode = "signin", { onSuccess } = {}) {
     panel.querySelector(".modal-body").innerHTML = formContent(currentMode);
     bind();
     focusForm();
+  }
+
+  /** Shown when Supabase has "Confirm email" enabled. */
+  function paintConfirmation(email) {
+    const title = panel.querySelector(".modal-title");
+    const subtitle = panel.querySelector(".modal-subtitle");
+    if (title) title.textContent = L("Almost there", "还差一步");
+    if (subtitle) subtitle.textContent = L("One click in your inbox and you are in.", "去邮箱点一下确认链接就可以了。");
+    panel.querySelector(".modal-body").innerHTML = CONFIRM_TEMPLATE(email || "");
+    bind();
+    panel.querySelector('[data-auth-switch="signin"]')?.focus({ preventScroll: true });
   }
 
   function bind() {
@@ -118,6 +145,11 @@ export function openAuthModal(mode = "signin", { onSuccess } = {}) {
       setButtonLoading(submit, true, isSignup ? L("Creating your account…", "正在创建账号…") : L("Logging in…", "正在登录…"));
       try {
         const data = await api.post(isSignup ? "/api/auth/signup" : "/api/auth/signin", payload);
+        // Supabase "Confirm email" is on: the account exists but has no session yet.
+        if (data.needsConfirmation) {
+          paintConfirmation(data.email || email);
+          return;
+        }
         setSession(data.user, data.summary);
         close();
         toast(isSignup ? L("Account created. You’re starting at zero.", "账号已创建，进度从 0 开始。") : L(`Welcome back, ${data.user.name.split(" ")[0]}.`, `欢迎回来，${data.user.name.split(" ")[0]}。`), { type: "success" });

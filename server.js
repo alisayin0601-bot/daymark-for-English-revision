@@ -10,8 +10,8 @@ loadEnv(ROOT);
 const { initDb } = require("./server/db");
 initDb();
 
-const { sessionUser, cleanupSessions } = require("./server/session");
-const { handleApi } = require("./server/api");
+const { resolveSession, cleanupSessions } = require("./server/session");
+const { handleApi, flushAllSessions } = require("./server/api");
 
 const PORT = Number(process.env.PORT) || 4173;
 const HOST = process.env.HOST || "127.0.0.1";
@@ -117,9 +117,9 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath.startsWith("/api/")) {
     try {
-      const user = sessionUser(req);
+      const session = await resolveSession(req, res);
       const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
-      const handled = await handleApi(req, res, url, user);
+      const handled = await handleApi(req, res, url, session);
       if (handled !== false) return;
     } catch (error) {
       console.error("[api] unhandled:", error);
@@ -159,13 +159,25 @@ server.listen(PORT, HOST, () => {
   const aiKey = aiProvider === "gemini" ? process.env.GEMINI_API_KEY : aiProvider === "openai" ? process.env.OPENAI_API_KEY : aiProvider === "qwen" ? process.env.QWEN_API_KEY : aiProvider === "openrouter" ? process.env.OPENROUTER_API_KEY : process.env.DEEPSEEK_API_KEY;
   const aiModel = aiProvider === "gemini" ? process.env.GEMINI_MODEL : aiProvider === "openai" ? process.env.OPENAI_MODEL : aiProvider === "qwen" ? process.env.QWEN_MODEL : aiProvider === "openrouter" ? process.env.OPENROUTER_MODEL : process.env.DEEPSEEK_MODEL;
   console.log(`  AI: ${aiKey ? `${aiProvider} (${aiModel || "default model"})` : `Off (add ${aiProvider === "gemini" ? "GEMINI_API_KEY" : aiProvider === "openai" ? "OPENAI_API_KEY" : aiProvider === "qwen" ? "QWEN_API_KEY" : aiProvider === "openrouter" ? "OPENROUTER_API_KEY" : "DEEPSEEK_API_KEY"} to .env)`}`);
+  const supabase = require("./server/supabase");
+  if (supabase.configured()) {
+    console.log(`  Data: Supabase (${supabase.settings().url})`);
+  } else {
+    console.log("  Data: local SQLite only — add SUPABASE_URL and SUPABASE_ANON_KEY to .env to sync across devices");
+  }
   console.log("");
 });
 
 function shutdown(signal) {
   console.log(`\n[server] ${signal}; closing.`);
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1500).unref();
+  const finish = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+  // Give queued Supabase writes a chance to land before the process exits.
+  flushAllSessions()
+    .catch((error) => console.warn("[sync] shutdown:", error?.message || error))
+    .finally(finish);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"]) {

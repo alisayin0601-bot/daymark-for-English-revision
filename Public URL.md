@@ -40,7 +40,7 @@ Daymark 是 **Node.js + SQLite** 的完整网站：页面、登录、API 都在�
 
 ## 路线 B：Render（推荐给非技术用户，免费额度够用）
 
-Render 支持 Node 服务、自动 HTTPS、环境变量。缺点：免费实例会休眠，SQLite 文件在免费实例重启后**可能丢失**，所以免费版只适合试用。
+Render 支持 Node 服务、自动 HTTPS、环境变量。免费实例会休眠，但**已经不再影响数据**：账号和学习数据都在 Supabase，本地 `data/daymark.db` 只是工作副本，重启被清空也没关系，下次登录会自动拉回来。
 
 1. 把项目推到 GitHub（**不要**提交 `.env`，它已经被 `.gitignore` 排除）。
 2. 打开 <https://render.com> → New → **Web Service** → 连接这个仓库。
@@ -58,9 +58,17 @@ Render 支持 Node 服务、自动 HTTPS、环境变量。缺点：免费实例�
    OPENROUTER_API_KEY=你的key
    OPENROUTER_MODEL=qwen/qwen3.8-flash
    OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
+
+   SUPABASE_URL=https://你的项目ref.supabase.co
+   SUPABASE_ANON_KEY=sb_publishable_...
+   DAYMARK_SESSION_SECRET=一串很长的随机字符
    ```
 
-5. 要长期保存数据，升级到付费实例并挂 **Disk**（例如挂载到 `/var/data`），再加：
+   `DAYMARK_SESSION_SECRET` 建议一定要设：它决定登录 cookie 的签名，
+   不设的话每次重新部署都会让所有人重新登录。
+
+5. **不需要再挂 Disk**。数据在 Supabase，免费实例重启不会丢。
+   如果仍然想保留本地副本以便离线，再按需挂载即可：
 
    ```ini
    DAYMARK_DB_PATH=/var/data/daymark.db
@@ -138,11 +146,13 @@ docker run -d --name daymark -p 8080:8080 \
 ## 上线前必须检查
 
 - **密钥只在服务器环境变量里**：`.env` 已进 `.gitignore`。如果 key 曾经提交过 GitHub，立刻去 OpenRouter 后台重置。
-- **数据库备份**：SQLite 是单文件，定期复制 `data/daymark.db`（WAL 模式下连同 `-wal`、`-shm`）到别处。
-- **注册开放给所有人**：目前任何访问者都能注册账号。要做邀请制，需要在注册接口加白名单。
-- **并发**：SQLite 适合中小流量；如果人数变多，需要换 PostgreSQL。
+- **Supabase 配置**：表、RLS 和 GRANT 是否都做了？在项目目录跑 `node scripts/check-supabase.mjs` 一次就能看清楚。
+- **会话密钥**：生产环境务必设 `DAYMARK_SESSION_SECRET`，否则重新部署后需要重新登录。
+- **数据库备份**：真正的数据在 Supabase，用它的自动备份 / `pg_dump` 即可。本地 `data/daymark.db` 只是缓存，不需要单独备份。
+- **注册开放给所有人**：目前任何访问者都能注册账号。要做邀请制，需要在 Supabase 后台关掉 sign-up，或加白名单。
+- **并发**：数据在 Postgres，多实例也没问题；本地 SQLite 只是每个实例自己的工作副本。
 - **AI 花费**：`.env` 里的 `AI_REQUESTS_PER_HOUR` 和 `AI_DAILY_LIMIT` 是限额，公开后建议调低。
-- **隐私/条款**：公开网站建议补上隐私政策和用户协议，尤其涉及写作/口语内容会被发送给 AI 服务商。
+- **隐私/条款**：公开网站建议补上隐私政策和用户协议，尤其涉及写作/口语内容会被发送给 AI 服务商，以及邮箱会存到 Supabase。
 
 ---
 

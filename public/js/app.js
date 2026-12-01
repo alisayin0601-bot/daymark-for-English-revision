@@ -123,8 +123,15 @@ async function renderAuthenticatedHome(token) {
 async function renderAppShell(token, section, slug) {
   if (!aiLoaded) {
     try {
-      await bootstrapApp();
+      const boot = await bootstrapApp();
       aiLoaded = true;
+      if (boot?.syncWarning) {
+        toast(
+          boot.syncWarning.message ||
+            "Your work is saved on this device but could not reach Supabase yet.",
+          { type: "error" }
+        );
+      }
     } catch (error) {
       if (error.name === "AbortError") return;
       if (error.status === 401) {

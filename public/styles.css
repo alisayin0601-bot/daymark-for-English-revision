@@ -581,6 +581,8 @@ button:focus:not(:focus-visible) {
 .select,
 .textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 46px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -2398,6 +2400,53 @@ button:focus:not(:focus-visible) {
 .auth-form .field + .field {
   margin-top: 15px;
 }
+/* Shown when Supabase requires an email confirmation before the first login. */
+.auth-modal--confirm {
+  padding: 8px 0 4px;
+}
+.auth-confirm {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.auth-confirm__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 54px;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: var(--forest-soft, #e4ece5);
+  color: var(--forest-deep, #1d4032);
+  font-size: 24px;
+  line-height: 1;
+}
+.auth-confirm__title {
+  margin: 0;
+  font-size: 21px;
+  letter-spacing: -0.02em;
+}
+.auth-confirm__text {
+  margin: 0;
+  max-width: 34ch;
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.auth-confirm__hint {
+  margin: 0 0 6px;
+  max-width: 34ch;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.auth-confirm .btn {
+  margin-top: 4px;
+}
 .password-action {
   display: inline-flex;
   align-items: center;
@@ -4022,6 +4071,7 @@ body.modal-open {
   }
   .modal-panel {
     max-height: 92vh;
+    max-height: 92dvh;
     border-radius: 24px 24px 0 0;
     transform: translateY(30px);
   }
@@ -4037,6 +4087,12 @@ body.modal-open {
   }
   .modal-footer {
     padding: 13px 22px calc(13px + env(safe-area-inset-bottom));
+  }
+  /* iOS Safari zooms the whole page when a focused field is smaller than 16px. */
+  .input,
+  .select,
+  .textarea {
+    font-size: 16px;
   }
   .auth-main {
     padding: 74px 20px 42px;

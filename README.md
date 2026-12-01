@@ -2,7 +2,7 @@
 
 A straightforward IELTS practice app: reading, writing, speaking, grammar, listening, a Mistake Book and spaced vocabulary review.
 
-Daymark runs as a single Node.js server with a vanilla JavaScript front end and a local SQLite database. There is no build step and no runtime dependency to install.
+Daymark runs as a single Node.js server with a vanilla JavaScript front end. Accounts and learning data live in **Supabase** (Postgres + Auth), with a local SQLite file used only as a working copy. There is no build step and no runtime dependency to install.
 
 ## Start
 
@@ -24,7 +24,7 @@ Stop the server with `Ctrl+C`.
 
 ## What is included
 
-- **Accounts:** email and password sign-up with password confirmation, login, logout and private per-user data. New accounts start with no streak, submissions, mistakes or saved words.
+- **Accounts:** email and password sign-up with password confirmation, login, logout and private per-user data, handled by **Supabase Auth**. `name` and `level` are stored in `user_metadata`. New accounts start with no streak, submissions, mistakes or saved words. Logins survive a server restart or a wiped disk.
 - **Reading:** a daily passage at your chosen band, tap-to-look-up dictionary, save-to-vocabulary, comprehension checks, a passage library and optional generated passages. You can also keep up to **3 reading books with 30 articles each**, create plain-text articles (or save daily passages), tap words for definitions and listen to the text.
 - **Writing:** Task 1 and Task 2 practice, a paragraph or full-response mode, local draft saving, history and criterion-based feedback.
 - **Speaking:** short and long turns, browser speech recognition where available, an editable transcript, history and feedback based on the transcript.
@@ -41,7 +41,55 @@ Stop the server with `Ctrl+C`.
 
 ## Make it public
 
-See [Public URL.md](Public%20URL.md) for tunnels, Render, a VPS with HTTPS, and Docker. The short version: Daymark is a Node server with SQLite, so it needs a host that runs Node (not GitHub Pages). Put secrets in the host's environment variables, never in the repository.
+See [Public URL.md](Public%20URL.md) for tunnels, Render, a VPS with HTTPS, and Docker. The short version: Daymark is a Node server, so it needs a host that runs Node (not GitHub Pages). Put secrets in the host's environment variables, never in the repository.
+
+Because accounts and data now live in Supabase, a host with an **ephemeral disk is fine** — a restart no longer loses anything, and you do not need a paid disk add-on. Set these in the host's environment:
+
+```ini
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_ANON_KEY=sb_publishable_...
+DAYMARK_SESSION_SECRET=<a long random string>
+HOST=0.0.0.0
+```
+
+`DAYMARK_SESSION_SECRET` keeps logins valid across redeploys. Health check path: `/api/status`.
+
+## Cross-device sync (Supabase)
+
+Full setup, SQL and troubleshooting: **[SUPABASE_SETUP.md](SUPABASE_SETUP.md)**. Short version:
+
+1. Run the SQL in `SUPABASE_SETUP.md` §1 in the Supabase SQL Editor (creates
+   `public.daymark_user_data`, enables RLS with `auth.uid() = user_id`, and grants
+   table privileges to `authenticated`).
+2. Put the project URL and publishable key in `.env`:
+
+   ```ini
+   SUPABASE_URL=https://your-project-ref.supabase.co
+   SUPABASE_ANON_KEY=sb_publishable_...
+   ```
+
+3. `node server.js`, then check:
+
+   ```bash
+   node scripts/check-supabase.mjs
+   ```
+
+Everything except `GET /api/writing/evaluate`-style AI calls is unaffected: the
+`/api/*` surface the front end already uses is unchanged. On each request the
+server mirrors the signed-in user's modules to/from `daymark_user_data`, so the
+same data appears on a laptop and a phone. The AI provider configuration is
+untouched and still optional.
+
+Two Supabase settings matter:
+
+- **Confirm email** (`Authentication → Sign In / Providers → Email`). If it is on,
+  a new user must click the link in their inbox before their first login; Daymark
+  shows a "confirm your email" panel instead of failing. Turn it off for a
+  smoother personal workflow.
+- **Table privileges.** RLS decides *which rows* a user may touch; `GRANT`
+  decides *whether the table is reachable at all*. Without
+  `grant ... to authenticated` every request fails with
+  `42501 permission denied`.
 
 ## AI is optional
 
@@ -95,19 +143,51 @@ The AI request limits are conservative spend guards. When a limit is reached, Da
 
 ## Data
 
-The SQLite database is created automatically at:
+Supabase is the source of truth. Each user has one row per module in
+`public.daymark_user_data`, keyed `(user_id, data_key)` with a `jsonb` payload:
+
+| `data_key` | Contents |
+|---|---|
+| `profile` | name, target band, streak, points, daily goal, active reading article |
+| `memory` | memory curve preference (long / short / mixed, words and mistakes toggles) |
+| `vocabulary` | custom word books, words, review history |
+| `reading` | reading books, articles, daily passages, attempts |
+| `writing` | writing submissions and feedback |
+| `speaking` | speaking submissions and feedback |
+| `mistakes` | the Mistake Book |
+| `grammar` | grammar practice history |
+| `listening` | listening exercises and attempts |
+| `today` | daily tasks and awarded points |
+| `activity` | activity events behind streaks and weekly charts |
+
+Request flow: the server pulls that user's documents from Supabase before a page
+reads data (cached for 30 s), serves the request from a local SQLite working copy,
+then pushes any changed modules back in one batched upsert about 250 ms later.
+Only documents whose content actually changed are uploaded. Primary keys are not
+trusted across devices: rows are re-inserted with fresh ids on import and every
+foreign key is remapped.
+
+The local working copy is created automatically at:
 
 ```text
 data/daymark.db
 ```
 
-Set `DAYMARK_DB_PATH` to use a different file. The database uses WAL mode. Back it up by copying the database file while the server is stopped, or use SQLite's backup tools.
+Set `DAYMARK_DB_PATH` to use a different file. It uses WAL mode. Because the real
+data is in Supabase, losing this file only costs one extra pull — it is a cache,
+not the archive. To start from a blank slate, delete `data/daymark.db` (plus
+`-wal`/`-shm`) and clear the user's rows in Supabase.
 
-Passwords are hashed with scrypt. Sessions are sent as an HttpOnly, SameSite=Lax cookie. All learner data is scoped to the signed-in account. There are no public profiles or leaderboards.
+Sessions are an HttpOnly, SameSite=Lax cookie signed with HMAC-SHA256 that carries
+the Supabase refresh token, so nothing about the session is stored in SQLite and a
+restart does not log anyone out. In production set `DAYMARK_SESSION_SECRET` to a
+long random value; otherwise a key is generated into `data/.session-key` and will
+be lost on an ephemeral disk (users then just need to log in again).
 
-Speaking audio is not uploaded or stored. Only the transcript is saved. Word lookups use the free Dictionary API and are cached locally.
+Passwords are never seen by Daymark: Supabase Auth owns them. All learner data is
+scoped to the signed-in account by RLS. There are no public profiles or leaderboards.
 
-To reset all local users and practice data, stop the server, delete `data/daymark.db` and its `-wal`/`-shm` files, then start the server again. This cannot be undone.
+Speaking audio is not uploaded or stored. Only the transcript is saved. Word lookups use the free Dictionary API and are cached locally (`dictionary_cache` is global, not per user, and is not synced).
 
 ## Themes
 
@@ -125,14 +205,17 @@ The choice is stored in `localStorage` under `daymark-theme`. `public/js/theme-i
 ```text
 server.js              HTTP server, static files, SPA fallback
 server/api.js          API routes and request handling
-server/ai.js           optional Gemini integration
+server/supabase.js     Supabase Auth + PostgREST client (zero dependencies)
+server/sync.js         document mirror between SQLite and daymark_user_data
+server/ai.js           optional AI provider integration
 server/content.js      built-in reading, writing, speaking, grammar and listening content
 server/feedback.js     rule-based writing/speaking feedback
-server/db.js           SQLite schema and connection
-server/session.js      sessions and password helpers
+server/db.js           SQLite schema and working-copy connection
+server/session.js      signed cookie sessions and Supabase token refresh
 server/activity.js     streak, weekly summary and daily plan
 server/dictionary.js   dictionary lookup and cache
 server/http.js         request/response helpers
+scripts/check-supabase.mjs  one-shot Supabase configuration check
 public/index.html      app shell
 public/styles.css      base component styles
 public/theme.css       Daymark theme and layout overrides
@@ -142,6 +225,7 @@ public/js/theme.js     theme presets and persistence
 public/js/i18n.js      English/Chinese UI language
 server/builtin-words/  three 500-word band-level word books
 server/books-api.js    word books, reading books and memory preferences
+SUPABASE_SETUP.md      Supabase table SQL, RLS, deployment and troubleshooting
 ```
 
 ## Notes
