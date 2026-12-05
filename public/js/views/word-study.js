@@ -184,7 +184,47 @@ export async function renderWordStudy(root, { signal, slug, section }) {
       <p>${L("words mastered. First try:", "个单词已掌握。首次答对：")} ${state.quizFirstTry} / ${words.length}.${state.spellQueue.length ? ` ${L("Spelling complete.", "拼写完成。")}` : ""}</p>
       <p>${L("Your words and memory schedule have been updated.", "单词和记忆计划已更新。")}</p>
       <div class="word-study-finish__actions"><a class="btn btn--primary" href="/app/vocabulary" data-link>${L("Back to words", "返回单词书")}</a><a class="btn btn--secondary" href="/app/word-study/${bookId}?count=${requestedCount}&spelling=${spellingMode}" data-link>${L("Study again", "再学一组")}</a></div>
+    </section>
+    <section class="feedback-card" id="feedback-card">
+      <div class="feedback-card__head">
+        <div>
+          <p class="eyebrow">${L("Feedback", "反馈")}</p>
+          <h3>${L("How is the word review going?", "背单词的体验怎么样？")}</h3>
+        </div>
+        <span class="feedback-card__badge">${icon("send", 14)} ${L("Goes straight to the maker", "直接发给开发者")}</span>
+      </div>
+      <form id="word-feedback-form">
+        <textarea class="textarea" id="feedback-message" rows="3" maxlength="4000" placeholder="${L("A word that felt wrong, a missing feature, anything — it all helps.", "哪个词不准、想要什么功能，都可以写在这里。")}" required></textarea>
+        <div class="feedback-card__actions">
+          <span class="feedback-card__note">${L("Your message is saved with your account so it can be replied to.", "反馈会跟你的账号一起保存，方便回复。")}</span>
+          <button class="btn btn--primary btn--small" type="submit">${L("Send feedback", "发送反馈")}</button>
+        </div>
+      </form>
     </section>`, L("Session complete", "学习完成"), L("Well done.", "完成了。"), words.length, words.length);
+
+    const feedbackForm = root.querySelector("#word-feedback-form");
+    feedbackForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const message = root.querySelector("#feedback-message")?.value.trim() || "";
+      const button = feedbackForm.querySelector('button[type="submit"]');
+      if (message.length < 4) {
+        toast(L("Please write a little more.", "请再多写一点。"), { type: "error" });
+        return;
+      }
+      button.disabled = true;
+      const original = button.textContent;
+      button.textContent = L("Sending…", "发送中…");
+      try {
+        await api.post("/api/feedback", { message, page: "word-study" });
+        feedbackForm.reset();
+        toast(L("Thank you — your feedback was sent.", "谢谢，反馈已发送。"), { type: "success" });
+      } catch (error) {
+        toast(error.message, { type: "error" });
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    });
   }
 
   paintLearn();

@@ -29,6 +29,7 @@ const COOKIE_NAME = "daymark_session";
 const SESSION_DAYS = 30;
 const SESSION_SECONDS = SESSION_DAYS * 86_400;
 const REFRESH_SKEW_MS = 60_000;
+const ADMIN_EMAIL = String(process.env.DAYMARK_ADMIN_EMAIL || "alisayin0601@gmail.com").toLowerCase();
 
 function db() {
   return dbModule.db;
@@ -354,6 +355,8 @@ function publicUser(row, { includeEmail = false } = {}) {
     streak: Number(row.streak_count) || 0,
     lastActiveDate: row.last_active_date || null,
     createdAt: row.created_at,
+    // Only a boolean leaves the server; the admin address itself never does.
+    isAdmin: Boolean(row.email) && String(row.email).toLowerCase() === ADMIN_EMAIL,
     joinedLabel: new Intl.DateTimeFormat("en-GB", { month: "long", year: "numeric" }).format(
       new Date(row.created_at)
     )

@@ -70,6 +70,13 @@ export function sidebarHTML(user, summary, active) {
       ${NAV_ITEMS.map((item) => navLink(item, active, summary)).join("")}
       <p class="nav-label nav-label--spaced">${L("Review", "复习")}</p>
       ${MEMORY_ITEMS.map((item) => navLink(item, active, summary)).join("")}
+      ${user?.isAdmin
+        ? `<p class="nav-label nav-label--spaced">${L("Owner", "站长")}</p>
+           <a class="side-link ${active === "feedback-inbox" ? "is-active" : ""}" href="/app/feedback-inbox" data-link data-nav="feedback-inbox">
+             <span class="side-link__icon">${icon("mail", 19)}</span>
+             <span class="side-link__label">${L("Feedback inbox", "反馈收件箱")}</span>
+           </a>`
+        : ""}
     </nav>
     <div class="sidebar__foot">
       <a class="sidebar-profile" href="/app/settings" data-link>

@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { icon } from "../icons.js";
 import { L, getLang } from "../i18n.js";
 import { speak } from "../speech.js";
+import { withWrite } from "../store.js";
 import {
   confirmDialog,
   escapeHTML,
@@ -153,10 +154,10 @@ function openNewArticle(bookId, { onSaved }) {
     const button = event.submitter || panel.querySelector("button[type=submit]");
     setButtonLoading(button, true, L("Saving…", "保存中…"));
     try {
-      await api.post(`/api/reading-books/${bookId}/articles`, { title, body });
+      const created = await withWrite(() => api.post(`/api/reading-books/${bookId}/articles`, { title, body }));
       close();
       toast(L("Article saved.", "文章已保存。"), { type: "success" });
-      onSaved?.();
+      onSaved?.(created?.article);
     } catch (error) {
       toast(error.message, { type: "error" });
       setButtonLoading(button, false);
@@ -190,10 +191,12 @@ export async function openSaveReadingModal(passage, { onSaved } = {}) {
     const button = event.submitter || panel.querySelector("button[type=submit]");
     setButtonLoading(button, true, L("Saving…", "保存中…"));
     try {
-      await api.post(`/api/reading-books/${bookId}/articles`, { title, body, source: "daily", sourceReadingId: passage.id });
+      const created = await withWrite(() =>
+        api.post(`/api/reading-books/${bookId}/articles`, { title, body, source: "daily", sourceReadingId: passage.id })
+      );
       close();
       toast(L("Passage saved to your reading book.", "文章已保存到阅读书。"), { type: "success" });
-      onSaved?.();
+      onSaved?.(created?.article);
     } catch (error) {
       toast(error.message, { type: "error" });
       setButtonLoading(button, false);
@@ -228,7 +231,23 @@ export async function renderReadingBooks(root, { signal } = {}) {
     const book = event.target.closest("[data-open-reading-book]");
     if (book) return openBook(Number(book.dataset.openReadingBook));
     const addArticle = event.target.closest("[data-add-article]");
-    if (addArticle) return openNewArticle(Number(addArticle.dataset.addArticle), { onSaved: () => openBook(Number(addArticle.dataset.addArticle)) });
+    if (addArticle) {
+      const bookId = Number(addArticle.dataset.addArticle);
+      return openNewArticle(bookId, {
+        onSaved: (article) => {
+          // Update from the previous state instead of refetching: the row the
+          // server just created is appended in place, so nothing else in this
+          // view loses its id mid-interaction.
+          if (detail?.book && article) {
+            detail.articles = [article, ...(detail.articles || [])];
+            detail.book = { ...detail.book, articleCount: (detail.book.articleCount || 0) + 1 };
+            root.innerHTML = detailHTML(detail);
+          } else {
+            openBook(bookId);
+          }
+        }
+      });
+    }
     const article = event.target.closest("[data-open-article]");
     if (article) {
       try { const data = await api.get(`/api/reading-articles/${article.dataset.openArticle}`); openReader(data.article); } catch (error) { toast(error.message, { type: "error" }); }
@@ -248,7 +267,17 @@ export async function renderReadingBooks(root, { signal } = {}) {
     if (deleteArticle) {
       const confirmed = await confirmDialog({ title: L("Delete this article?", "删除这篇文章？"), message: L("This cannot be undone.", "删除后无法恢复。"), confirmLabel: L("Delete", "删除"), danger: true });
       if (!confirmed) return;
-      try { await api.delete(`/api/reading-articles/${deleteArticle.dataset.deleteArticle}`); await loadBook(detail.book.id); } catch (error) { toast(error.message, { type: "error" }); }
+      try {
+        await withWrite(() => api.delete(`/api/reading-articles/${deleteArticle.dataset.deleteArticle}`));
+        const removedId = Number(deleteArticle.dataset.deleteArticle);
+        if (detail?.book) {
+          detail.articles = (detail.articles || []).filter((entry) => entry.id !== removedId);
+          detail.book = { ...detail.book, articleCount: Math.max(0, (detail.book.articleCount || 1) - 1) };
+          root.innerHTML = detailHTML(detail);
+        } else {
+          await loadBook(detail.book.id);
+        }
+      } catch (error) { toast(error.message, { type: "error" }); }
       return;
     }
     const deleteBook = event.target.closest("[data-delete-reading-book]");

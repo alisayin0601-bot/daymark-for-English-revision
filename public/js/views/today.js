@@ -34,12 +34,14 @@ function chartHTML(board) {
     <div class="streak-chart">
       <div class="streak-chart__plot">
         <div class="streak-target" style="bottom:${targetPx.toFixed(1)}px"></div>
-        ${(board.week || []).map((day) => {
+        ${(board.week || []).map((day, index) => {
           const count = day.completed || 0;
           const height = Math.min(100, (count / max) * 100);
-          return `<div class="streak-column ${day.isToday ? "is-today" : ""}">
+          const shown = Math.max(count ? 7 : 0, height);
+          const reached = count > 0 && count >= board.goal;
+          return `<div class="streak-column ${day.isToday ? "is-today" : ""} ${reached ? "is-goal" : ""}">
             <span class="streak-column__value">${count}</span>
-            <span class="streak-column__track"><i style="height:${Math.max(count ? 7 : 0, height)}%"></i></span>
+            <span class="streak-column__track"><i style="--h:${shown.toFixed(1)}%;--d:${index * 70}ms"></i></span>
             <span class="streak-column__day">${escapeHTML(day.label || "")}</span>
           </div>`;
         }).join("")}
@@ -50,6 +52,18 @@ function chartHTML(board) {
       <div class="points-chip">${icon("award", 15)} <strong>${board.points}</strong> ${L("points", "积分")}</div>
     </div>
   </section>`;
+}
+
+/** Entry point to the weekly/monthly memory recap. */
+function recapCardHTML() {
+  return `<a class="recap-card" href="/app/recap" data-link>
+    <span class="recap-card__art">${icon("sparkles", 22)}</span>
+    <span class="recap-card__copy">
+      <strong>${L("Words you finished", "已经记住的词")}</strong>
+      <span>${L("See this week's completed words and turn them into an AI article.", "看看本周完成的单词，用 AI 写成一篇短文。")}</span>
+    </span>
+    <span class="recap-card__cta">${icon("arrowRight", 16)}</span>
+  </a>`;
 }
 
 function kindLabel(kind) {
@@ -135,7 +149,7 @@ export async function renderToday(root, { signal }) {
         </div>
       </header>
       <div class="today-layout">
-        <div class="today-main">${planCard(board)}</div>
+        <div class="today-main">${planCard(board)}${recapCardHTML()}</div>
         <aside class="today-aside">${chartHTML(board)}</aside>
       </div>
     </div>`;

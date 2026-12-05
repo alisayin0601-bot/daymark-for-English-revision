@@ -1,10 +1,12 @@
 import { api } from "../api.js";
 import { icon } from "../icons.js";
+import { L } from "../i18n.js";
 import { refreshSummary, store } from "../store.js";
 import {
   escapeHTML,
   escapeAttr,
   levelLabel,
+  openModal,
   progressRing,
   scrollToId,
   setButtonLoading,
@@ -25,7 +27,7 @@ const GLYPHS = {
   "subject-verb-agreement": "s → v"
 };
 
-function indexHTML(data, state) {
+function indexHTML(data, state, custom = { topics: [] }) {
   const byCategory = data.topics.reduce((map, topic) => {
     map[topic.category] = (map[topic.category] || 0) + 1;
     return map;
@@ -73,6 +75,30 @@ function indexHTML(data, state) {
         .join("")}
     </div>
     <p class="grammar-empty" id="grammar-empty" hidden>No topic matches that search. Try a smaller word.</p>
+    <section class="custom-grammar">
+      <header class="custom-grammar__head">
+        <div>
+          <p class="eyebrow">${L("My grammar", "我的语法")}</p>
+          <h2>${L("Topics you wrote yourself", "自己写的语法主题")}</h2>
+          <p>${L("The ten built-in topics stay as they are. Add your own rules, examples and check questions alongside them.", "内置的十个主题保持不变，你可以在旁边加自己的规则、例句和自测题。")}</p>
+        </div>
+        <button class="btn btn--primary btn--small" type="button" data-new-custom-grammar>${icon("plus", 14)} ${L("New topic", "新建主题")}</button>
+      </header>
+      ${custom.topics?.length
+        ? `<div class="custom-grammar__grid">${custom.topics
+            .map(
+              (topic) => `<article class="custom-grammar-card">
+                <div class="custom-grammar-card__body">
+                  <strong>${escapeHTML(topic.title)}</strong>
+                  ${topic.summary ? `<span>${escapeHTML(topic.summary)}</span>` : ""}
+                  ${topic.questions?.length ? `<em>${topic.questions.length} ${L("check questions", "道自测题")}</em>` : ""}
+                </div>
+                <button class="icon-button" type="button" data-delete-custom-grammar="${topic.id}" aria-label="${L("Delete topic", "删除主题")}">${icon("trash", 14)}</button>
+              </article>`
+            )
+            .join("")}</div>`
+        : `<p class="custom-grammar__empty">${L("Nothing here yet. Create the topic you keep forgetting.", "还没有。把你总是记不住的那条规则写下来。")}</p>`}
+    </section>
     <div class="grammar-map-link">
       <span>${icon("bookmark", 18)}</span>
       <div><strong>The mistakes you make become tomorrow’s practice.</strong><p>Every wrong answer here is gathered in your Mistake Book with its explanation.</p></div>
@@ -191,11 +217,13 @@ export async function renderGrammar(root, { slug, signal }) {
   if (signal) signal.addEventListener("abort", abort, { once: true });
   const state = { filter: "All", query: "" };
   let data = null;
+  let custom = { topics: [] };
 
   root.innerHTML = `<div class="page-loading"><div class="skeleton-line skeleton-line--eyebrow"></div><div class="skeleton-line skeleton-line--heading"></div><div class="skeleton-line skeleton-line--medium"></div>${`<div class="skeleton-grid" style="margin-top:30px">${Array.from({ length: 6 }, () => '<div class="skeleton-card"></div>').join("")}</div>`}</div>`;
 
   try {
     data = await api.get("/api/grammar", { signal: controller.signal });
+    custom = await api.get("/api/grammar/custom", { signal: controller.signal }).catch(() => ({ topics: [] }));
   } catch (error) {
     if (error.name === "AbortError") return () => {};
     root.innerHTML = `<div class="fatal-view"><div class="fatal-view__mark">${icon("alert", 24)}</div><p class="eyebrow">The lesson book is closed</p><h1>We couldn’t open grammar just now.</h1><p>${escapeHTML(error.message)}</p><button class="btn btn--primary" data-retry-grammar>Try again ${icon("rotate", 16)}</button></div>`;
@@ -204,8 +232,81 @@ export async function renderGrammar(root, { slug, signal }) {
   }
 
   function paintIndex() {
-    root.innerHTML = indexHTML(data, state);
+    root.innerHTML = indexHTML(data, state, custom);
+    bindCustomGrammar();
     applyFilters();
+  }
+
+  /** User-authored topics live beside the built-in shelf, never replace it. */
+  function bindCustomGrammar() {
+    root.querySelector("[data-new-custom-grammar]")?.addEventListener("click", openCustomTopicModal);
+    root.querySelectorAll("[data-delete-custom-grammar]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        try {
+          await api.delete(`/api/grammar/custom/${button.dataset.deleteCustomGrammar}`);
+          custom.topics = custom.topics.filter((topic) => String(topic.id) !== button.dataset.deleteCustomGrammar);
+          paintIndex();
+          toast("Topic removed.", { type: "success" });
+        } catch (error) {
+          toast(error.message, { type: "error" });
+        }
+      });
+    });
+  }
+
+  function openCustomTopicModal() {
+    const modal = openModal({
+      title: "Create your own grammar topic",
+      subtitle: "Write the rule in your own words, add one example pair, and optionally a check question.",
+      size: "lg",
+      content: `<form id="custom-grammar-form" class="auth-form">
+        <div class="field"><label class="field__label">Title</label><input class="input" name="title" maxlength="120" required placeholder="e.g. Articles before uncountable nouns"></div>
+        <div class="field"><label class="field__label">One-line summary</label><input class="input" name="summary" maxlength="400" placeholder="When to use a/an/— "></div>
+        <div class="field"><label class="field__label">Your notes</label><textarea class="textarea" name="notes" rows="6" placeholder="Explain the rule the way you wish it had been explained to you."></textarea></div>
+        <div class="custom-grammar-examples">
+          <div class="field"><label class="field__label">Wrong</label><input class="input" name="wrong" maxlength="300" placeholder="He gave me an advice."></div>
+          <div class="field"><label class="field__label">Right</label><input class="input" name="right" maxlength="300" placeholder="He gave me some advice."></div>
+        </div>
+        <div class="field"><label class="field__label">Check question (optional)</label><input class="input" name="prompt" maxlength="400" placeholder="Choose the correct sentence."></div>
+        <div class="field"><label class="field__label">Options, comma separated</label><input class="input" name="options" placeholder="She gave me an advice., She gave me a piece of advice."></div>
+        <button class="btn btn--primary btn--full" type="submit">Save topic</button>
+      </form>`
+    });
+    if (!modal) return;
+    const { panel, close } = modal;
+    panel.querySelector("#custom-grammar-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.target;
+      const options = String(form.options.value || "")
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      const questions =
+        form.prompt.value.trim() && options.length >= 2
+          ? [{ prompt: form.prompt.value.trim(), options, answerIndex: 0 }]
+          : [];
+      const button = form.querySelector('button[type="submit"]');
+      button.disabled = true;
+      try {
+        const result = await api.post("/api/grammar/custom", {
+          title: form.title.value.trim(),
+          summary: form.summary.value.trim(),
+          notes: form.notes.value.trim(),
+          examples: form.right.value.trim()
+            ? [{ wrong: form.wrong.value.trim(), right: form.right.value.trim() }]
+            : [],
+          questions
+        });
+        custom.topics = [result.topic, ...custom.topics];
+        close();
+        paintIndex();
+        toast("Topic created.", { type: "success" });
+      } catch (error) {
+        toast(error.message, { type: "error" });
+      } finally {
+        button.disabled = false;
+      }
+    });
   }
 
   function applyFilters() {

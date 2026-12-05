@@ -81,6 +81,53 @@ export function updateUser(patch) {
   announce();
 }
 
+// ---------------------------------------------------------------------------
+// Write transactions
+//
+// Views bump this counter around every create/update/delete. While a write is
+// in flight a view must not replace what it is showing with a freshly fetched
+// snapshot: on the server a snapshot import can re-assign row ids, and a stale
+// response would otherwise hand the next click an id that no longer exists.
+// ---------------------------------------------------------------------------
+
+let pendingWrites = 0;
+let idleWaiters = [];
+
+export function beginWrite() {
+  pendingWrites += 1;
+  return pendingWrites;
+}
+
+export function endWrite() {
+  pendingWrites = Math.max(0, pendingWrites - 1);
+  if (pendingWrites === 0) {
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+  return pendingWrites;
+}
+
+export function isWriting() {
+  return pendingWrites > 0;
+}
+
+/** Run a mutation inside a write transaction and always release it. */
+export async function withWrite(task) {
+  beginWrite();
+  try {
+    return await task();
+  } finally {
+    endWrite();
+  }
+}
+
+/** Resolves once no write is in flight (used before applying a snapshot). */
+export function whenIdle() {
+  if (pendingWrites === 0) return Promise.resolve();
+  return new Promise((resolve) => idleWaiters.push(resolve));
+}
+
 export function userInitials(name = "") {
   const pieces = String(name).trim().split(/\s+/).filter(Boolean);
   if (!pieces.length) return "W";

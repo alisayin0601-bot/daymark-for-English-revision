@@ -26,6 +26,8 @@ const APP_VIEWS = {
   mistakes: async () => ({ render: (await import("./views/mistakes.js")).renderMistakes, title: "Mistake Book" }),
   vocabulary: async () => ({ render: (await import("./views/vocabulary.js")).renderVocabulary, title: "Vocabulary" }),
   "word-study": async () => ({ render: (await import("./views/word-study.js")).renderWordStudy, title: "Word study" }),
+  recap: async () => ({ render: (await import("./views/word-recap.js")).renderWordRecap, title: "Memory recap" }),
+  "feedback-inbox": async () => ({ render: (await import("./views/feedback-inbox.js")).renderFeedbackInbox, title: "Feedback inbox" }),
   settings: async () => ({ render: (await import("./views/settings.js")).renderSettings, title: "Settings" })
 };
 
@@ -231,6 +233,10 @@ async function renderRoute() {
         await renderUnknown();
         return;
       }
+      if (section === "feedback-inbox" && !store.user?.isAdmin) {
+        await renderUnknown();
+        return;
+      }
       await renderAppShell(token, section, parts[2] || null);
       return;
     }
@@ -301,6 +307,12 @@ async function init() {
   });
   await checkSession();
   await renderRoute();
+  // Daily reminder: only meaningful once we know who is signed in.
+  if (store.user) {
+    import("./reminders.js")
+      .then(({ initReminders }) => initReminders())
+      .catch((error) => console.warn("[reminders] init failed", error));
+  }
 }
 
 init();

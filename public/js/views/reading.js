@@ -4,7 +4,7 @@ import { L, getLang } from "../i18n.js";
 import { aiBadge, sourceBadge, pageBack } from "../components.js";
 import { icon } from "../icons.js";
 import { speak } from "../speech.js";
-import { store, refreshSummary, updateUser } from "../store.js";
+import { store, refreshSummary, updateUser, withWrite } from "../store.js";
 import {
   escapeHTML,
   escapeAttr,
@@ -18,6 +18,7 @@ import {
 } from "../ui.js";
 
 const OPTION_LETTERS = ["A", "B", "C", "D", "E"];
+const STUDY_MODE_KEY = "daymark-reading-study-mode";
 const GENERATOR_STYLES = [
   { value: "news", label: "News", hint: "A story with a hook" },
   { value: "academic article", label: "Academic", hint: "Evidence and nuance" },
@@ -168,7 +169,8 @@ function wordPanelWord(state) {
 
 function articleHTML(state) {
   const passage = state.passage;
-  return `<article class="passage-card" id="passage-card">
+  const studying = Boolean(state.studyMode);
+  return `<article class="passage-card${studying ? " is-studying" : ""}" id="passage-card">
     <div class="reading-progress" aria-hidden="true"><span class="reading-progress__bar"></span></div>
     <div class="passage-meta">
       <span>${state.activeArticle ? L("From your reading book", "来自阅读书") : passage.isDaily ? L("Daily edition", "每日文章") : L("From your library", "来自收藏")}</span>
@@ -182,8 +184,24 @@ function articleHTML(state) {
       <span>${icon("clock", 14)} ${passage.minutes} min</span>
       <span>${icon("bookOpen", 14)} ${passage.wordCount} words</span>
       <span class="passage-byline__source">${sourceBadge(passage.source)}</span>
-      <span class="passage-byline__hint">${icon("cursor", 14)} Tap any word</span>
+      <span class="passage-byline__hint">${icon("cursor", 14)} ${
+        studying ? L("Study mode: tapped words are saved", "背单词模式：点过的词会存入词书") : L("Read mode: reading only", "阅读模式：仅阅读")
+      }</span>
     </div>
+    <div class="study-bar" id="study-bar">
+      <div class="study-bar__copy">
+        <strong>${studying ? L("Study mode is on", "背单词模式已开启") : L("Study mode is off", "背单词模式未开启")}</strong>
+        <span>${
+          studying
+            ? L("Tap an English word to save it, with its meaning, to “Article words”.", "点英文单词会连释义一起存进「文章生词」。")
+            : L("Turn it on to save tapped words. Nothing is added to your word books in read mode.", "开启后点过的词才会存进词书；阅读模式下不会收词。")
+        }</span>
+      </div>
+      <button class="btn ${studying ? "btn--ghost" : "btn--primary"} btn--small" type="button" id="toggle-study-mode">
+        ${studying ? `${icon("x", 14)} ${L("Turn off", "关闭收词")}` : `${icon("plus", 14)} ${L("Start collecting", "开启收词")}`}
+      </button>
+    </div>
+    <div class="collect-strip" id="collect-strip" hidden></div>
     <div class="passage-divider"><span></span>${icon("feather", 15)}<span></span></div>
     <div class="passage-body">
       ${passage.paragraphs.map((paragraph, index) => `<p class="passage-paragraph${index === 0 ? " is-opening" : ""}">${paragraphHTML(paragraph)}</p>`).join("")}
@@ -430,9 +448,109 @@ export async function renderReading(root, { signal }) {
     readToday: Boolean(store.summary?.today?.types?.includes("reading")),
     word: null,
     results: null,
-    activeArticle: null
+    activeArticle: null,
+    // Words are only collected once the reader opts into study mode.
+    studyMode: localStorage.getItem(STUDY_MODE_KEY) === "1"
   };
   let dictionaryState = null;
+  // Words collected from this passage: wordKey -> { id, word, meaningZh }
+  const collected = new Map();
+
+  function renderCollectStrip() {
+    const strip = root.querySelector("#collect-strip");
+    if (!strip) return;
+    if (!collected.size) {
+      strip.hidden = true;
+      strip.innerHTML = "";
+      return;
+    }
+    strip.hidden = false;
+    strip.innerHTML = `<span class="collect-strip__hint">${icon("leaf", 14)} ${L(
+      "Tapping a word saves it to “Article words”",
+      "点过的词会自动存进「文章生词」"
+    )}</span>
+      <button class="collect-strip__count" type="button" data-open-collected>
+        ${L(`${collected.size} collected`, `已收集 ${collected.size} 个`)} ${icon("arrowRight", 13)}
+      </button>`;
+  }
+
+  function setStudyMode(on) {
+    state.studyMode = Boolean(on);
+    localStorage.setItem(STUDY_MODE_KEY, state.studyMode ? "1" : "0");
+    paint();
+    toast(
+      state.studyMode
+        ? L("Study mode on. Tapped words go straight into your word book.", "已开启收词：点过的词会直接进词书。")
+        : L("Study mode off. Tapping a word only looks it up.", "已关闭收词：点词只查释义，不进词书。"),
+      { type: state.studyMode ? "success" : "default" }
+    );
+  }
+
+  function openCollectedModal() {    const entries = [...collected.values()];
+    openModal({
+      title: L("Collected from this article", "本文已收集的单词"),
+      subtitle: L("Saved in your “Article words” book. Remove one here if you did not mean to keep it.", "已存进「文章生词」词书，收错了可以在这里移除。"),
+      size: "sm",
+      content: `<div class="collect-list">${entries
+        .map(
+          (entry) => `<div class="collect-list__row">
+            <div><strong>${escapeHTML(entry.word)}</strong><span>${escapeHTML(entry.meaningZh || "")}</span></div>
+            <button class="icon-button" type="button" data-drop-collected="${escapeAttr(entry.key)}" aria-label="Remove">${icon("trash", 14)}</button>
+          </div>`
+        )
+        .join("")}</div>`
+    });
+  }
+
+  /**
+   * Only words the reader actually taps WHILE in study mode are collected.
+   * Read mode is a no-op, so browsing a passage never fills the word books.
+   */
+  async function autoCollect(token, entry) {
+    if (!state.studyMode) return;
+    const definition = entry?.definitionZh || entry?.definition || "";
+    if (!token || !definition) return;
+    const key = token.toLowerCase();
+    if (collected.has(key)) {
+      if (dictionaryState) {
+        dictionaryState.saved = true;
+        renderWordPanel();
+      }
+      return;
+    }
+    try {
+      const result = await withWrite(() =>
+        api.post("/api/vocabulary/collect", {
+          word: entry.word || token,
+          definition,
+          meaningZh: entry.definitionZh || "",
+          phonetic: entry.phonetic || dictionaryState?.phonetic || "",
+          partOfSpeech: entry.pos || "",
+          example: entry.example || ""
+        })
+      );
+      if (result?.reason === "already") {
+        collected.set(key, { key, id: result.id, word: token, meaningZh: definition });
+      } else if (result?.collected) {
+        collected.set(key, { key, id: result.id, word: token, meaningZh: definition });
+      } else if (result?.reason === "full" || result?.reason === "no-room") {
+        toast(
+          L("Your word books are full, so this word was not saved.", "词书已满，这个词没有存进去。"),
+          { type: "error" }
+        );
+        return;
+      } else {
+        return;
+      }
+      if (dictionaryState) {
+        dictionaryState.saved = true;
+        renderWordPanel();
+      }
+      renderCollectStrip();
+    } catch (error) {
+      if (error.name !== "AbortError") console.warn("[reading] collect failed", error);
+    }
+  }
 
   root.innerHTML = `<div class="page-loading"><div class="skeleton-line skeleton-line--eyebrow"></div><div class="skeleton-line skeleton-line--heading"></div><div class="skeleton-line skeleton-line--medium"></div><div class="skeleton-card" style="margin-top:30px;min-height:480px"></div></div>`;
 
@@ -454,6 +572,7 @@ export async function renderReading(root, { signal }) {
     state.passage.lastAttempt = state.lastAttempt;
     root.innerHTML = readingPageHTML(state);
     renderWordPanel();
+    renderCollectStrip();
     updateProgress();
   }
 
@@ -493,6 +612,7 @@ export async function renderReading(root, { signal }) {
         error: null
       };
       renderWordPanel();
+      autoCollect(token, dictionaryState.entries[0]);
       return;
     }
     dictionaryState = {
@@ -520,6 +640,14 @@ export async function renderReading(root, { signal }) {
         error: null
       };
       renderWordPanel();
+      autoCollect(token, {
+        word: data.entry.word,
+        definition: (data.entry.entries || [])[0]?.definition || "",
+        definitionZh: data.entry.meaningZh || "",
+        pos: (data.entry.entries || [])[0]?.pos || "",
+        example: (data.entry.entries || [])[0]?.example || "",
+        phonetic: data.entry.phonetic
+      });
     } catch (error) {
       if (error.name === "AbortError") return;
       dictionaryState = {
@@ -678,6 +806,31 @@ export async function renderReading(root, { signal }) {
     }
     if (event.target.closest("#open-library")) {
       openLibrary();
+      return;
+    }
+    if (event.target.closest("[data-open-collected]")) {
+      openCollectedModal();
+      return;
+    }
+    if (event.target.closest("#toggle-study-mode")) {
+      setStudyMode(!state.studyMode);
+      return;
+    }
+    const dropCollected = event.target.closest("[data-drop-collected]");
+    if (dropCollected) {
+      const key = dropCollected.dataset.dropCollected;
+      const entry = collected.get(key);
+      if (entry) {
+        try {
+          await withWrite(() => api.delete(`/api/vocabulary/${entry.id}`));
+          collected.delete(key);
+          renderCollectStrip();
+          dropCollected.closest(".collect-list__row")?.remove();
+          toast(L("Removed from your word book.", "已从词书中移除。"), { type: "success" });
+        } catch (error) {
+          toast(error.message, { type: "error" });
+        }
+      }
       return;
     }
     if (event.target.closest("[data-clear-word]")) {

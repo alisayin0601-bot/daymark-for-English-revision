@@ -38,7 +38,10 @@ const MODULE_TABLES = {
   mistakes: ["mistakes"],
   grammar: ["grammar_progress"],
   today: ["daily_task_days", "daily_tasks"],
-  activity: ["activity_events"]
+  activity: ["activity_events"],
+  // Added after the initial release; existing documents are unaffected.
+  reminder: ["reminder_prefs"],
+  grammar_custom: ["grammar_custom_topics", "grammar_custom_questions"]
 };
 
 /** Columns that hold JSON text in SQLite but real JSON in the Supabase payload. */
@@ -49,7 +52,9 @@ const JSON_COLUMNS = {
   writing_submissions: ["feedback_json"],
   speaking_submissions: ["feedback_json"],
   listening_exercises: ["questions_json"],
-  listening_attempts: ["answers_json"]
+  listening_attempts: ["answers_json"],
+  grammar_custom_topics: ["examples_json"],
+  grammar_custom_questions: ["options_json"]
 };
 
 /** child column -> parent table, used to remap ids on import. */
@@ -58,7 +63,8 @@ const FOREIGN_KEYS = {
   vocab_reviews: { vocab_id: "vocabulary" },
   reading_articles: { book_id: "reading_books", source_reading_id: "passages" },
   reading_attempts: { passage_id: "passages" },
-  listening_attempts: { exercise_id: "listening_exercises" }
+  listening_attempts: { exercise_id: "listening_exercises" },
+  grammar_custom_questions: { topic_id: "grammar_custom_topics" }
 };
 
 /** Insert order: parents before children. */
@@ -78,7 +84,10 @@ const IMPORT_ORDER = [
   "grammar_progress",
   "daily_task_days",
   "daily_tasks",
-  "activity_events"
+  "activity_events",
+  "reminder_prefs",
+  "grammar_custom_topics",
+  "grammar_custom_questions"
 ];
 
 const PROFILE_COLUMNS = [
@@ -331,24 +340,85 @@ function markPullResult(localUserId, ok) {
   pullState.set(localUserId, { at: Date.now(), ok });
 }
 
+/** True while a debounced push for this user is queued. */
+function isPushPending(localUserId) {
+  return pendingPush.has(localUserId);
+}
+
+/**
+ * True when local rows differ from the last snapshot we sent or received.
+ * Used to block a pull that would overwrite unsent local edits.
+ */
+function hasLocalChanges(localUserId) {
+  if (!isSynced(localUserId)) return false;
+  const previous = lastHashes.get(localUserId);
+  if (!previous) return false;
+  let docs;
+  try {
+    docs = exportAll(localUserId);
+  } catch {
+    return false;
+  }
+  for (const [key, payload] of Object.entries(docs)) {
+    if (previous.get(key) !== hashDoc(payload)) return true;
+  }
+  return false;
+}
+
+/** Never let a snapshot import land on top of unsent local work. */
+function isUnsettled(localUserId) {
+  return isPushPending(localUserId) || hasLocalChanges(localUserId);
+}
+
 /**
  * Supabase -> SQLite.
- * Only modules present in the remote payload are replaced, so a partial remote
- * document set never deletes local data that has not been uploaded yet.
+ *
+ * Only modules whose remote content actually differs from what we already have
+ * are imported. Importing re-assigns primary keys, so skipping unchanged
+ * modules is what keeps the ids a page is holding valid (this is the fix for
+ * "this word is not found in this book" / "That reading book could not be
+ * found" after the 30s pull window).
  */
-async function pullUser(localUser, sb) {
+async function pullUser(localUser, sb, { force = false } = {}) {
   if (!supabase.configured() || !sb?.accessToken || !sb?.userId) return { pulled: 0, modules: [] };
+  // An unsettled local state must never be replaced by a remote snapshot.
+  if (!force && isUnsettled(localUser.id)) {
+    return { pulled: 0, modules: [], skipped: "pending-local-changes" };
+  }
 
   const rows = await supabase.fetchDocuments(sb.accessToken, sb.userId);
-  const docs = new Map();
-  for (const row of rows) docs.set(row.key, row.payload && typeof row.payload === "object" ? row.payload : {});
+  const remote = new Map();
+  for (const row of rows) remote.set(row.key, row.payload && typeof row.payload === "object" ? row.payload : {});
 
-  if (!docs.size) {
+  if (!remote.size) {
     markPullResult(localUser.id, true);
     return { pulled: 0, modules: [] };
   }
 
-  const modules = Object.keys(MODULE_TABLES).filter((key) => docs.has(key));
+  // Short-circuit: keep only the modules that genuinely changed remotely.
+  const known = lastHashes.get(localUser.id) || new Map();
+  const changedKeys = [];
+  for (const [key, payload] of remote) {
+    if (known.get(key) !== hashDoc(payload)) changedKeys.push(key);
+  }
+
+  if (!changedKeys.length) {
+    markPullResult(localUser.id, true);
+    return { pulled: rows.length, modules: [], unchanged: true };
+  }
+
+  const droppedKeys = [...known.keys()].filter((key) => !remote.has(key));
+  const modules = Object.keys(MODULE_TABLES).filter(
+    (key) => changedKeys.includes(key) || droppedKeys.includes(key)
+  );
+  // The profile/memory document is applied directly to the users row.
+  const profileChanged = changedKeys.includes("profile") || droppedKeys.includes("profile");
+
+  if (!modules.length && !profileChanged) {
+    markPullResult(localUser.id, true);
+    return { pulled: rows.length, modules: [], unchanged: true };
+  }
+
   const idMaps = {};
 
   db().exec("SAVEPOINT daymark_pull");
@@ -368,11 +438,11 @@ async function pullUser(localUser, sb) {
     for (const table of IMPORT_ORDER) {
       for (const moduleKey of modules) {
         if (!MODULE_TABLES[moduleKey].includes(table)) continue;
-        importTable(table, docs.get(moduleKey)?.tables?.[table] || [], idMaps);
+        importTable(table, remote.get(moduleKey)?.tables?.[table] || [], idMaps);
       }
     }
 
-    applyProfile(localUser.id, docs.get("profile"), idMaps);
+    if (profileChanged) applyProfile(localUser.id, remote.get("profile"), idMaps);
     db().exec("RELEASE daymark_pull");
   } catch (error) {
     try {
@@ -386,11 +456,11 @@ async function pullUser(localUser, sb) {
 
   // Remember what the remote looked like so the next push only sends changes.
   const hashes = new Map();
-  for (const [key, payload] of docs) hashes.set(key, hashDoc(payload));
+  for (const [key, payload] of remote) hashes.set(key, hashDoc(payload));
   lastHashes.set(localUser.id, hashes);
   markPullResult(localUser.id, true);
 
-  return { pulled: rows.length, modules };
+  return { pulled: rows.length, modules: [...modules, ...(profileChanged ? ["profile"] : [])] };
 }
 
 /** SQLite -> Supabase, sending only documents whose content changed. */
@@ -484,5 +554,8 @@ module.exports = {
   forgetUser,
   needsPull,
   isSynced,
-  markPullResult
+  markPullResult,
+  isPushPending,
+  hasLocalChanges,
+  isUnsettled
 };

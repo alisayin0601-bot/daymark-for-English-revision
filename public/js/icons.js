@@ -48,6 +48,7 @@ const paths = {
   alert: `<path d="M10.3 3.7 2.5 17.2A2 2 0 0 0 4.2 20h15.6a2 2 0 0 0 1.7-2.8L13.7 3.7a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5M12 17v.1"/>`,
   gear: `<circle cx="12" cy="12" r="3"/><path d="M12 2.5v2M12 19.5v2M4.3 4.3l1.4 1.4M18.3 18.3l1.4 1.4M2.5 12h2M19.5 12h2M4.3 19.7l1.4-1.4M18.3 5.7l1.4-1.4"/>`,
   send: `<path d="m21 3-7.2 18-3.6-7.2L3 10.2 21 3Z"/><path d="m10.2 13.8 4.3-4.3"/>`,
+  bell: `<path d="M18 8a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 14 18 8Z"/><path d="M10.3 20a2 2 0 0 0 3.4 0"/>`,
   copy: `<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>`,
   external: `<path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/>`,
   quote: `<path d="M9 6H5.5A2.5 2.5 0 0 0 3 8.5V13h5V9H5.5"/><path d="M20 6h-3.5A2.5 2.5 0 0 0 14 8.5V13h5V9h-2.5"/>`,
@@ -73,9 +74,11 @@ export function icon(name, size = 20, className = "") {
 export function logoMark(size = 42, className = "", light = false) {
   const tile = light ? "#F8FAFC" : "currentColor";
   const mark = light ? "#24506D" : "#FFFFFF";
+  // A checkbox with a tick: the mark reads as "done for today".
   return `<svg class="brand-mark ${className}" width="${size}" height="${size}" viewBox="0 0 36 36" fill="none" aria-hidden="true">
     <rect width="36" height="36" rx="9" fill="${tile}"/>
-    <path d="M18.2 9.5v17M13.3 14.4l4.9-4.9M13.8 26.5h8.8" stroke="${mark}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="8.75" y="8.75" width="18.5" height="18.5" rx="4.6" stroke="${mark}" stroke-opacity="0.5" stroke-width="1.9"/>
+    <path d="M13.4 18.4l3.35 3.35 6.85-7.4" stroke="${mark}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`;
 }
 

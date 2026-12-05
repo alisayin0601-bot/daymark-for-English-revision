@@ -87,6 +87,27 @@ function pageHTML(user, aiConfigured, aiModel, aiProvider) {
         <a class="btn btn--secondary btn--small" href="/app/vocabulary" data-link>${icon("rotate", 14)} ${L("Open memory plan", "打开记忆计划")}</a>
       </section>
 
+      <section class="settings-card" id="reminder-card">
+        <div class="settings-card__head"><span class="settings-card__icon">${icon("bell", 18)}</span><div><p class="eyebrow">${L("Reminder", "提醒")}</p><h2>${L("Daily study nudge", "每日学习提醒")}</h2></div></div>
+        <p class="settings-copy">${L("While Daymark is open, a banner appears if you have not practised by your chosen time. Allow notifications to get a system alert too.", "Daymark 打开时，如果你到点还没练习就会显示提醒条。允许通知后还会弹系统提醒。")}</p>
+        <label class="settings-toggle"><input type="checkbox" id="reminder-enabled"> <span>${L("Remind me every day", "每天提醒我")}</span></label>
+        <div class="reminder-controls">
+          <label class="field"><span class="field__label">${L("Time", "时间")}</span><input class="input" type="time" id="reminder-time" value="20:00"></label>
+          <label class="field"><span class="field__label">${L("Tone", "语气")}</span>
+            <select class="select" id="reminder-style">
+              <option value="gentle">${L("Gentle", "温和")}</option>
+              <option value="firm">${L("Firm", "严格")}</option>
+            </select>
+          </label>
+        </div>
+        <div class="reminder-actions">
+          <button class="btn btn--secondary btn--small" type="button" id="reminder-permission">${icon("bell", 14)} ${L("Allow browser notifications", "允许浏览器通知")}</button>
+          <button class="btn btn--primary btn--small" type="button" id="reminder-save">${L("Save reminder", "保存提醒")}</button>
+          <span class="reminder-status" id="reminder-status"></span>
+        </div>
+        <p class="settings-hint">${L("A closed browser cannot fire a timer. On iPhone, add Daymark to the Home Screen first.", "浏览器完全关闭时不会触发；iPhone 需先「添加到主屏幕」。")}</p>
+      </section>
+
       <section class="settings-card">
         <div class="settings-card__head"><span class="settings-card__icon">${icon("info", 18)}</span><div><p class="eyebrow">${L("Good to know", "说明")}</p><h2>${L("About Daymark", "关于 Daymark")}</h2></div></div>
         <ul class="settings-list">
@@ -164,6 +185,60 @@ export async function renderSettings(root, { signal }) {
         toast("Select the line and copy it manually.", { type: "error" });
       }
     });
+  });
+
+  // ---- daily reminder -----------------------------------------------------
+  const reminderEnabled = root.querySelector("#reminder-enabled");
+  const reminderTime = root.querySelector("#reminder-time");
+  const reminderStyle = root.querySelector("#reminder-style");
+  const reminderStatus = root.querySelector("#reminder-status");
+  let reminderModule = null;
+
+  import("../reminders.js")
+    .then(async (mod) => {
+      reminderModule = mod;
+      const prefs = await mod.loadReminder();
+      if (!prefs) return;
+      if (reminderEnabled) reminderEnabled.checked = Boolean(prefs.enabled);
+      if (reminderTime) reminderTime.value = prefs.time || "20:00";
+      if (reminderStyle) reminderStyle.value = prefs.style || "gentle";
+      if (reminderStatus) {
+        const permission = mod.notificationPermission();
+        reminderStatus.textContent =
+          permission === "granted"
+            ? L("Notifications allowed", "已允许通知")
+            : permission === "unsupported"
+              ? L("This browser cannot show notifications", "此浏览器不支持通知")
+              : L("Notifications not allowed yet", "尚未允许通知");
+      }
+    })
+    .catch((error) => console.warn("[settings] reminder load failed", error));
+
+  root.querySelector("#reminder-permission")?.addEventListener("click", async () => {
+    if (!reminderModule) return;
+    const permission = await reminderModule.requestNotificationPermission();
+    if (reminderStatus) {
+      reminderStatus.textContent =
+        permission === "granted"
+          ? L("Notifications allowed", "已允许通知")
+          : L("Notifications blocked — the in-app banner still works.", "通知被拒绝——站内提醒条仍然有效。");
+    }
+  });
+
+  root.querySelector("#reminder-save")?.addEventListener("click", async () => {
+    if (!reminderModule) return;
+    try {
+      const prefs = await reminderModule.saveReminder({
+        enabled: Boolean(reminderEnabled?.checked),
+        time: reminderTime?.value || "20:00",
+        style: reminderStyle?.value || "gentle"
+      });
+      reminderModule.refreshReminderState(prefs);
+      toast(L("Reminder saved.", "提醒已保存。"), { type: "success" });
+      if (reminderStatus) reminderStatus.textContent = L("Saved", "已保存");
+    } catch (error) {
+      toast(error.message, { type: "error" });
+    }
   });
 
   root.querySelector("#sign-out")?.addEventListener("click", async () => {

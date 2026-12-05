@@ -296,6 +296,43 @@ CREATE TABLE IF NOT EXISTS dictionary_cache (
   payload_json TEXT NOT NULL,
   fetched_at INTEGER NOT NULL
 );
+
+-- Daily study reminder preference (one row per user).
+CREATE TABLE IF NOT EXISTS reminder_prefs (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  remind_at TEXT NOT NULL DEFAULT '20:00',
+  style TEXT NOT NULL DEFAULT 'gentle',
+  last_sent_date TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- User-authored grammar topics. Built-in topics in content.js are untouched.
+CREATE TABLE IF NOT EXISTS grammar_custom_topics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  summary TEXT,
+  notes TEXT,
+  examples_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grammar_custom_user ON grammar_custom_topics(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS grammar_custom_questions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  topic_id INTEGER NOT NULL REFERENCES grammar_custom_topics(id) ON DELETE CASCADE,
+  prompt TEXT NOT NULL,
+  options_json TEXT,
+  answer_index INTEGER NOT NULL DEFAULT 0,
+  explanation TEXT,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grammar_custom_q_topic ON grammar_custom_questions(topic_id, position);
 `;
 
 function count(sql, params = []) {

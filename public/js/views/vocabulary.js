@@ -3,6 +3,7 @@ import { icon } from "../icons.js";
 import { L } from "../i18n.js";
 import { navigate } from "../router.js";
 import { speak } from "../speech.js";
+import { withWrite } from "../store.js";
 import {
   confirmDialog,
   escapeHTML,
@@ -426,9 +427,22 @@ export async function renderVocabulary(root, { signal } = {}) {
     }
     const remove = event.target.closest("[data-delete-word]");
     if (remove && book) {
+      const wordId = Number(remove.dataset.deleteWord);
       try {
-        await api.delete(`/api/word-books/${book.id}/words/${remove.dataset.deleteWord}`);
-        await loadLibrary(book.id);
+        await withWrite(() => api.delete(`/api/word-books/${book.id}/words/${wordId}`));
+        // Update from the previous state: drop just this row and re-paint.
+        // Re-fetching here is what used to hand the next click a stale id.
+        words = words.filter((word) => word.id !== wordId);
+        book = {
+          ...book,
+          wordCount: Math.max(0, Number(book.wordCount || words.length + 1) - 1)
+        };
+        if (library?.books) {
+          library.books = library.books.map((entry) =>
+            entry.id === book.id ? { ...entry, wordCount: book.wordCount } : entry
+          );
+        }
+        paint();
       } catch (error) { toast(error.message, { type: "error" }); }
     }
   }, { signal: controller.signal });

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Daymark — simplified app theme
+   Daymark 鈥?simplified app theme
    Loaded after styles.css. Replaces the editorial visual language with a
    quieter, clearer product interface.
    ========================================================================== */
@@ -1473,7 +1473,7 @@ a:hover {
 }
 
 /* ==========================================================================
-   Existing rooms — reduce ornament, normalise surfaces
+   Existing rooms 鈥?reduce ornament, normalise surfaces
    ========================================================================== */
 .passage-card,
 .prompt-card,
@@ -4580,7 +4580,8 @@ body,
   left: 0;
   z-index: 1;
   height: 0;
-  border-top: 1px dashed #b1bec7;
+  border-top: 1px dashed var(--dm-accent);
+  opacity: 0.55;
   pointer-events: none;
 }
 .streak-target span {
@@ -4620,8 +4621,10 @@ body,
   display: flex;
   align-items: flex-end;
   overflow: hidden;
-  border-radius: 4px 4px 0 0;
-  background: var(--dm-bg-deep);
+  border-radius: 5px 5px 0 0;
+  /* The grey baseline track is intentionally gone: only days with work draw a
+     bar, and it grows in the active theme colour. */
+  background: transparent;
 }
 .streak-column__blocks {
   display: flex;
@@ -5413,7 +5416,8 @@ body,
   display: inline-block;
   width: 18px;
   height: 0;
-  border-top: 1px dashed #b1bec7;
+  border-top: 1px dashed var(--dm-accent);
+  opacity: 0.55;
 }
 .streak-target {
   z-index: 3;
@@ -5556,12 +5560,27 @@ body,
   display: block;
   width: 100%;
   min-height: 0;
-  border-radius: 4px 4px 0 0;
-  background: #a9c4d2;
-  transition: height 0.25s ease;
+  height: var(--h, 0%);
+  border-radius: 5px 5px 0 0;
+  /* Solid colour first: browsers without color-mix() still get a theme bar. */
+  background: var(--dm-accent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--dm-accent) 62%, #ffffff) 0%, var(--dm-accent) 100%);
+  box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.35) inset;
+  transform-origin: bottom center;
+  animation: streak-bar-grow 0.85s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--d, 0ms);
+  transition: height 0.45s var(--ease, ease);
 }
 .streak-column.is-today .streak-column__track i {
-  background: var(--dm-accent);
+  background: var(--dm-accent-strong, var(--dm-accent));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--dm-accent) 78%, #ffffff) 0%, var(--dm-accent-strong, var(--dm-accent)) 100%);
+}
+.streak-column.is-goal .streak-column__track i {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--dm-accent) 35%, transparent), 0 6px 18px -8px color-mix(in srgb, var(--dm-accent) 70%, transparent);
+}
+@keyframes streak-bar-grow {
+  from { height: 0; opacity: 0.35; }
+  to { height: var(--h, 0%); opacity: 1; }
 }
 .streak-column__blocks {
   display: none;

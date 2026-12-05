@@ -32,6 +32,7 @@ const {
   aiConfigured: isAiConfigured,
   GEMINI_MODEL,
   generateReading,
+  generateReadingFromWords,
   evaluateWriting,
   evaluateSpeaking,
   generateListening,
@@ -1517,6 +1518,77 @@ async function handleVocabularyCreate(req, res, ctx) {
   return ok(res, { word: wordView(row), duplicate: false }, 201);
 }
 
+/**
+ * Find (or lazily create) the word book that collects words tapped while
+ * reading. Kept separate from the user's own books so history stays tidy.
+ */
+function ensureArticleBookRow(userId) {
+  const existing = db()
+    .prepare("SELECT * FROM word_books WHERE user_id = ? AND template_key = 'article-words'")
+    .get(userId);
+  if (existing) return existing;
+  const total = db().prepare("SELECT COUNT(*) AS n FROM word_books WHERE user_id = ?").get(userId).n || 0;
+  if (total >= 5) return null;
+  const now = nowMs();
+  const info = db()
+    .prepare(
+      "INSERT INTO word_books (user_id, name, color, is_builtin, template_key, created_at, updated_at) VALUES (?, ?, ?, 0, 'article-words', ?, ?)"
+    )
+    .run(userId, "Article words", "#3c6483", now, now);
+  return db().prepare("SELECT * FROM word_books WHERE id = ?").get(Number(info.lastInsertRowid));
+}
+
+/**
+ * Auto-collect a word the reader tapped. Idempotent: tapping the same word
+ * twice never creates a duplicate row.
+ */
+async function handleVocabularyCollect(req, res, ctx) {
+  const body = await readJson(req);
+  const word = sanitizeText(body.word, 80);
+  const definition = sanitizeText(body.definition || body.meaningZh, 900);
+  const key = wordKey(word);
+  if (!word || !key || !definition) return ok(res, { collected: false, reason: "empty" });
+
+  const book = ensureArticleBookRow(ctx.user.id);
+  if (!book) return ok(res, { collected: false, reason: "no-room" });
+
+  const used =
+    db().prepare("SELECT COUNT(*) AS n FROM vocabulary WHERE user_id = ? AND book_id = ?").get(ctx.user.id, book.id).n || 0;
+  const existing = db()
+    .prepare("SELECT id FROM vocabulary WHERE user_id = ? AND book_id = ? AND word_key = ?")
+    .get(ctx.user.id, book.id, key);
+  if (existing) return ok(res, { collected: false, reason: "already", id: existing.id, bookId: book.id, total: used });
+  if (used >= 1000) return ok(res, { collected: false, reason: "full", bookId: book.id, total: used });
+
+  const now = nowMs();
+  const info = db()
+    .prepare(
+      `INSERT INTO vocabulary
+       (user_id, book_id, word, word_key, phonetic, part_of_speech, definition, meaning_zh, example, source,
+        interval_index, memory_step, next_review_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reading', 0, 0, 0, ?, ?)`
+    )
+    .run(
+      ctx.user.id,
+      book.id,
+      word,
+      key,
+      sanitizeText(body.phonetic, 80),
+      sanitizeText(body.partOfSpeech, 40),
+      definition,
+      sanitizeText(body.meaningZh, 900),
+      sanitizeText(body.example, 700),
+      now,
+      now
+    );
+  return ok(res, {
+    collected: true,
+    id: Number(info.lastInsertRowid),
+    bookId: book.id,
+    total: used + 1
+  });
+}
+
 async function handleVocabularyReview(req, res, ctx) {
   const body = await readJson(req);
   const rating = VOCAB_RATINGS.has(body.rating) ? body.rating : null;
@@ -1781,6 +1853,353 @@ async function handleDictionary(req, res, ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// Word recap, feedback, reminders and user-authored grammar
+// ---------------------------------------------------------------------------
+
+const ADMIN_EMAIL = String(process.env.DAYMARK_ADMIN_EMAIL || "alisayin0601@gmail.com").toLowerCase();
+const RECAP_MAX_WORDS = 40;
+
+function isAdminUser(user) {
+  return Boolean(user?.email) && String(user.email).toLowerCase() === ADMIN_EMAIL;
+}
+
+/** Words whose full memory cycle finished inside a week/month window. */
+async function handleVocabularyCompleted(req, res, ctx) {
+  const range = req.url.searchParams?.get("range") === "month" || ctx.url?.searchParams?.get("range") === "month" ? "month" : "week";
+  const days = range === "month" ? 30 : 7;
+  const since = Date.now() - days * 86_400_000;
+  const rows = db()
+    .prepare(
+      `SELECT id, word, word_key, definition, meaning_zh, example, memory_done_at
+       FROM vocabulary
+       WHERE user_id = ? AND memory_done_at IS NOT NULL AND memory_done_at >= ?
+       ORDER BY memory_done_at DESC
+       LIMIT 300`
+    )
+    .all(ctx.user.id, since);
+  return ok(res, {
+    range,
+    since,
+    total: rows.length,
+    words: rows.map((row) => ({
+      id: row.id,
+      word: row.word,
+      meaningZh: row.meaning_zh || row.definition || "",
+      completedAt: Number(row.memory_done_at) || 0
+    }))
+  });
+}
+
+/**
+ * Build a reading article from the words mastered this week/month and drop it
+ * into a fresh reading book. Falls back to a template outline when no AI key
+ * is configured, so the feature never dead-ends.
+ */
+async function handleVocabularyRecapArticle(req, res, ctx) {
+  const body = await readJson(req);
+  const range = body.range === "month" ? "month" : "week";
+  const days = range === "month" ? 30 : 7;
+  const since = Date.now() - days * 86_400_000;
+  const requested = Array.isArray(body.words)
+    ? body.words.map((item) => String(item || "").trim()).filter(Boolean)
+    : [];
+  let words = requested;
+  if (!words.length) {
+    words = db()
+      .prepare(
+        `SELECT word FROM vocabulary
+         WHERE user_id = ? AND memory_done_at IS NOT NULL AND memory_done_at >= ?
+         ORDER BY memory_done_at DESC LIMIT ?`
+      )
+      .all(ctx.user.id, since, RECAP_MAX_WORDS)
+      .map((row) => row.word);
+  }
+  words = [...new Set(words.map((word) => word.trim()).filter(Boolean))].slice(0, RECAP_MAX_WORDS);
+  if (words.length < 3) {
+    return fail(res, 400, "Finish a few more words first — at least 3 words are needed to write a recap article.");
+  }
+
+  const level = isValidLevel(body.level) ? body.level : ctx.user.level;
+  let article = null;
+  let source = "studio";
+  if (aiConfigured()) {
+    try {
+      article = await generateReadingFromWords({ words, level, range });
+      source = "ai";
+    } catch (error) {
+      console.error("[recap] AI generation failed:", error?.message || error);
+    }
+  }
+  if (!article) {
+    article = {
+      title: range === "month" ? "This month in review" : "This week in review",
+      paragraphs: [
+        `A short recap of the ${words.length} words you finished this ${range === "month" ? "month" : "week"}: ${words.join(", ")}.`,
+        "Write two or three sentences here using as many of these words as you can. Then re-read it tomorrow — recall is what makes the memory stick."
+      ]
+    };
+  }
+
+  const now = nowMs();
+  const bookName = `${range === "month" ? "Monthly" : "Weekly"} recap · ${dayKey()}`;
+  let bookRow = db().prepare("SELECT * FROM reading_books WHERE user_id = ? ORDER BY created_at DESC LIMIT 1").get(ctx.user.id);
+  const bookInfo = db()
+    .prepare("INSERT INTO reading_books (user_id, name, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run(ctx.user.id, bookName, "#3c6483", now, now);
+  const bookId = Number(bookInfo.lastInsertRowid);
+  const text = (article.paragraphs || []).join("\n\n").slice(0, 120_000);
+  const articleInfo = db()
+    .prepare(
+      "INSERT INTO reading_articles (user_id, book_id, title, body, source, source_reading_id, word_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)"
+    )
+    .run(
+      ctx.user.id,
+      bookId,
+      sanitizeText(article.title, 160) || bookName,
+      text,
+      source === "ai" ? "ai" : "custom",
+      text.split(/\s+/).filter(Boolean).length,
+      now,
+      now
+    );
+  void bookRow;
+  return ok(
+    res,
+    {
+      source,
+      words,
+      book: { id: bookId, name: bookName },
+      article: {
+        id: Number(articleInfo.lastInsertRowid),
+        title: sanitizeText(article.title, 160) || bookName
+      }
+    },
+    201
+  );
+}
+
+/** Reader feedback. Stored per author so RLS never blocks the write. */
+async function handleFeedbackCreate(req, res, ctx) {
+  const body = await readJson(req);
+  const message = sanitizeMultiline(body.message, 4000);
+  const mood = sanitizeText(body.mood, 20) || "neutral";
+  const page = sanitizeText(body.page, 60) || "word-study";
+  if (message.trim().length < 4) return fail(res, 400, "Please write a little more so it is useful.");
+  if (!authRateLimit(`feedback:${ctx.user.id}`, 20, 3_600_000)) {
+    return fail(res, 429, "You have sent a lot of feedback already. Please try again later.");
+  }
+  if (!supabase.configured() || !ctx.sb?.accessToken) {
+    return fail(res, 503, "Feedback needs the cloud connection to be online.", "SUPABASE_NOT_CONFIGURED");
+  }
+  const key = `feedback:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+  const payload = {
+    message,
+    mood,
+    page,
+    appVersion: 2,
+    userLabel: sanitizeText(ctx.user.name, 60),
+    level: ctx.user.level,
+    createdAt: new Date().toISOString()
+  };
+  await supabase.upsertDocuments(ctx.sb.accessToken, ctx.sb.userId, [{ key, payload }]);
+  return ok(res, { stored: true, key }, 201);
+}
+
+/** Admin-only inbox. Non-admins simply get their own submissions back. */
+async function handleFeedbackInbox(req, res, ctx) {
+  if (!supabase.configured() || !ctx.sb?.accessToken) {
+    return ok(res, { items: [], admin: isAdminUser(ctx.user), cloud: false });
+  }
+  let items = [];
+  try {
+    const rows = await supabase.fetchDocumentsByPrefix(ctx.sb.accessToken, "feedback:");
+    items = rows.map((row) => ({
+      key: row.key,
+      author: row.userId,
+      updatedAt: row.updatedAt,
+      ...row.payload
+    }));
+  } catch (error) {
+    console.warn("[feedback] inbox failed:", error?.message || error);
+    return ok(res, { items: [], admin: isAdminUser(ctx.user), error: error.message });
+  }
+  return ok(res, { items, admin: isAdminUser(ctx.user), cloud: true });
+}
+
+function readReminder(userId) {
+  const row = db().prepare("SELECT * FROM reminder_prefs WHERE user_id = ?").get(userId);
+  if (row) {
+    return {
+      enabled: Boolean(row.enabled),
+      time: row.remind_at || "20:00",
+      style: row.style || "gentle",
+      lastSentDate: row.last_sent_date || null
+    };
+  }
+  return { enabled: false, time: "20:00", style: "gentle", lastSentDate: null };
+}
+
+async function handleReminderGet(req, res, ctx) {
+  return ok(res, { reminder: readReminder(ctx.user.id) });
+}
+
+async function handleReminderUpdate(req, res, ctx) {
+  const body = await readJson(req);
+  const current = readReminder(ctx.user.id);
+  const enabled = body.enabled === undefined ? current.enabled : Boolean(body.enabled);
+  const rawTime = String(body.time || current.time);
+  const time = /^\d{1,2}:\d{2}$/.test(rawTime) ? rawTime.padStart(5, "0") : current.time;
+  const style = ["gentle", "firm"].includes(body.style) ? body.style : current.style;
+  const now = nowMs();
+  db().prepare(
+    `INSERT INTO reminder_prefs (user_id, enabled, remind_at, style, last_sent_date, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET enabled = excluded.enabled, remind_at = excluded.remind_at,
+       style = excluded.style, updated_at = excluded.updated_at`
+  ).run(ctx.user.id, enabled ? 1 : 0, time, style, current.lastSentDate, now, now);
+  return ok(res, { reminder: readReminder(ctx.user.id) });
+}
+
+function customGrammarView(row, questions = []) {
+  return {
+    id: row.id,
+    title: row.title,
+    summary: row.summary || "",
+    notes: row.notes || "",
+    examples: parseJSON(row.examples_json, []) || [],
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+    questions: questions.map((question) => ({
+      id: question.id,
+      prompt: question.prompt,
+      options: parseJSON(question.options_json, []) || [],
+      answerIndex: Number(question.answer_index) || 0,
+      explanation: question.explanation || ""
+    }))
+  };
+}
+
+async function handleCustomGrammarList(req, res, ctx) {
+  const topics = db()
+    .prepare("SELECT * FROM grammar_custom_topics WHERE user_id = ? ORDER BY created_at DESC, id DESC")
+    .all(ctx.user.id);
+  const questions = db()
+    .prepare("SELECT * FROM grammar_custom_questions WHERE user_id = ? ORDER BY position ASC, id ASC")
+    .all(ctx.user.id);
+  const grouped = new Map();
+  for (const question of questions) {
+    if (!grouped.has(question.topic_id)) grouped.set(question.topic_id, []);
+    grouped.get(question.topic_id).push(question);
+  }
+  return ok(res, { topics: topics.map((row) => customGrammarView(row, grouped.get(row.id) || [])) });
+}
+
+function normalizeCustomQuestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 20)
+    .map((item, index) => {
+      const prompt = sanitizeText(item?.prompt, 500);
+      const options = Array.isArray(item?.options)
+        ? item.options.map((option) => sanitizeText(option, 200)).filter(Boolean).slice(0, 6)
+        : [];
+      if (!prompt || options.length < 2) return null;
+      return {
+        prompt,
+        options,
+        answerIndex: clamp(Number(item?.answerIndex) || 0, 0, options.length - 1),
+        explanation: sanitizeText(item?.explanation, 600),
+        position: index
+      };
+    })
+    .filter(Boolean);
+}
+
+async function handleCustomGrammarCreate(req, res, ctx) {
+  const body = await readJson(req);
+  const title = sanitizeText(body.title, 120);
+  if (title.length < 2) return fail(res, 400, "Give the topic a title.");
+  const total = db().prepare("SELECT COUNT(*) AS n FROM grammar_custom_topics WHERE user_id = ?").get(ctx.user.id).n || 0;
+  if (total >= 100) return fail(res, 409, "You can keep up to 100 custom topics.");
+  const now = nowMs();
+  const examples = Array.isArray(body.examples)
+    ? body.examples
+        .slice(0, 20)
+        .map((entry) => ({
+          wrong: sanitizeText(entry?.wrong, 300),
+          right: sanitizeText(entry?.right, 300),
+          note: sanitizeText(entry?.note, 300)
+        }))
+        .filter((entry) => entry.right)
+    : [];
+  const info = db()
+    .prepare(
+      "INSERT INTO grammar_custom_topics (user_id, title, summary, notes, examples_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run(
+      ctx.user.id,
+      title,
+      sanitizeText(body.summary, 400),
+      sanitizeMultiline(body.notes, 6000),
+      JSON.stringify(examples),
+      now,
+      now
+    );
+  const topicId = Number(info.lastInsertRowid);
+  for (const question of normalizeCustomQuestions(body.questions)) {
+    db().prepare(
+      "INSERT INTO grammar_custom_questions (user_id, topic_id, prompt, options_json, answer_index, explanation, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(ctx.user.id, topicId, question.prompt, JSON.stringify(question.options), question.answerIndex, question.explanation, question.position, now);
+  }
+  const row = db().prepare("SELECT * FROM grammar_custom_topics WHERE id = ?").get(topicId);
+  const questions = db().prepare("SELECT * FROM grammar_custom_questions WHERE topic_id = ? ORDER BY position").all(topicId);
+  return ok(res, { topic: customGrammarView(row, questions) }, 201);
+}
+
+async function handleCustomGrammarUpdate(req, res, ctx) {
+  const row = db()
+    .prepare("SELECT * FROM grammar_custom_topics WHERE id = ? AND user_id = ?")
+    .get(Number(ctx.params.id), ctx.user.id);
+  if (!row) return fail(res, 404, "That custom topic could not be found.");
+  const body = await readJson(req);
+  const title = body.title === undefined ? row.title : sanitizeText(body.title, 120);
+  if (title.length < 2) return fail(res, 400, "Give the topic a title.");
+  const examples = Array.isArray(body.examples)
+    ? body.examples
+        .slice(0, 20)
+        .map((entry) => ({
+          wrong: sanitizeText(entry?.wrong, 300),
+          right: sanitizeText(entry?.right, 300),
+          note: sanitizeText(entry?.note, 300)
+        }))
+        .filter((entry) => entry.right)
+    : parseJSON(row.examples_json, []);
+  db().prepare(
+    "UPDATE grammar_custom_topics SET title = ?, summary = ?, notes = ?, examples_json = ?, updated_at = ? WHERE id = ?"
+  ).run(
+    title,
+    body.summary === undefined ? row.summary : sanitizeText(body.summary, 400),
+    body.notes === undefined ? row.notes : sanitizeMultiline(body.notes, 6000),
+    JSON.stringify(examples),
+    nowMs(),
+    row.id
+  );
+  const updated = db().prepare("SELECT * FROM grammar_custom_topics WHERE id = ?").get(row.id);
+  const questions = db().prepare("SELECT * FROM grammar_custom_questions WHERE topic_id = ? ORDER BY position").all(row.id);
+  return ok(res, { topic: customGrammarView(updated, questions) });
+}
+
+async function handleCustomGrammarDelete(req, res, ctx) {
+  const row = db()
+    .prepare("SELECT * FROM grammar_custom_topics WHERE id = ? AND user_id = ?")
+    .get(Number(ctx.params.id), ctx.user.id);
+  if (!row) return fail(res, 404, "That custom topic could not be found.");
+  db().prepare("DELETE FROM grammar_custom_questions WHERE topic_id = ? AND user_id = ?").run(row.id, ctx.user.id);
+  db().prepare("DELETE FROM grammar_custom_topics WHERE id = ? AND user_id = ?").run(row.id, ctx.user.id);
+  return ok(res, { deleted: true });
+}
+
+// ---------------------------------------------------------------------------
 // Routing
 // ---------------------------------------------------------------------------
 
@@ -1846,6 +2265,17 @@ route("GET", /^\/api\/vocabulary$/, handleVocabulary);
 route("POST", /^\/api\/vocabulary\/session$/, handleVocabularySession);
 route("POST", /^\/api\/vocabulary$/, handleVocabularyCreate);
 route("POST", /^\/api\/vocabulary\/(?<id>\d+)\/review$/, handleVocabularyReview);
+route("POST", /^\/api\/vocabulary\/collect$/, handleVocabularyCollect);
+route("GET", /^\/api\/vocabulary\/completed$/, handleVocabularyCompleted);
+route("POST", /^\/api\/vocabulary\/recap-article$/, handleVocabularyRecapArticle);
+route("POST", /^\/api\/feedback$/, handleFeedbackCreate);
+route("GET", /^\/api\/feedback\/inbox$/, handleFeedbackInbox);
+route("GET", /^\/api\/reminder$/, handleReminderGet);
+route("PATCH", /^\/api\/reminder$/, handleReminderUpdate);
+route("GET", /^\/api\/grammar\/custom$/, handleCustomGrammarList);
+route("POST", /^\/api\/grammar\/custom$/, handleCustomGrammarCreate);
+route("PATCH", /^\/api\/grammar\/custom\/(?<id>\d+)$/, handleCustomGrammarUpdate);
+route("DELETE", /^\/api\/grammar\/custom\/(?<id>\d+)$/, handleCustomGrammarDelete);
 route("DELETE", /^\/api\/vocabulary\/(?<id>\d+)$/, handleVocabularyDelete);
 route("GET", /^\/api\/grammar$/, handleGrammar);
 route("POST", /^\/api\/grammar\/complete$/, handleGrammarComplete);
@@ -1864,9 +2294,19 @@ async function handleApi(req, res, url, session) {
   if (user && sb?.accessToken) liveSessions.set(user.id, { user, sb });
   const pathname = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
 
-  // Make sure the local working copy is in step with Supabase before a handler
-  // reads it. Cached for a short window, so a burst of requests pulls once.
-  if (user && sb?.accessToken && !pathname.startsWith("/api/auth/") && sync.needsPull(user.id)) {
+  // A snapshot import re-assigns primary keys, so it must never run in front of
+  // a write (the page is still holding ids from its current render) and never on
+  // top of local work that has not been pushed yet. Together with the per-module
+  // hash check in sync.pullUser this keeps ids stable while a page is open.
+  const canPull =
+    Boolean(user) &&
+    Boolean(sb?.accessToken) &&
+    req.method === "GET" &&
+    !pathname.startsWith("/api/auth/") &&
+    sync.needsPull(user.id) &&
+    !sync.isUnsettled(user.id);
+
+  if (canPull) {
     try {
       await sync.pullUser(user, sb);
     } catch (error) {

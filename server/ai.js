@@ -272,6 +272,42 @@ Return JSON exactly in this shape:
   return normalizeGeneratedReading(raw);
 }
 
+/**
+ * Write a short reading passage that naturally reuses words the learner has
+ * just finished in their memory cycle. Used by the weekly/monthly recap.
+ */
+async function generateReadingFromWords({ words = [], level = "6-7", range = "week" }) {
+  const list = words.slice(0, 40);
+  const system =
+    "You are an experienced IELTS reading item writer and careful editor. You write natural, accurate English and never invent citations or fake statistics. You return only valid JSON.";
+  const prompt = `Write a short IELTS-style reading passage that reuses the vocabulary the learner has just mastered.
+Level: ${level} (IELTS band)
+The learner finished these words this ${range}: ${list.join(", ")}
+
+Requirements:
+- Length: 180–260 words across 3–4 paragraphs.
+- Every listed word must appear at least once, used naturally and correctly.
+- British spelling. No headings, no markdown, no citations.
+- Give the passage a title that reflects the learner's own word list.
+- Estimate reading minutes.
+- Keep it encouraging in tone; this is a recap, not an exam.
+
+Return JSON exactly in this shape:
+{"title":"...","subtitle":"one-sentence deck","paragraphs":["...","..."],"minutes":2}`;
+  const raw = await callGemini({ system, prompt, temperature: 0.9, maxOutputTokens: 1400 });
+  const data = typeof raw === "string" ? JSON.parse(stripCodeFences(raw)) : raw;
+  const paragraphs = Array.isArray(data?.paragraphs)
+    ? data.paragraphs.map((entry) => safeString(entry, 3000)).filter(Boolean).slice(0, 8)
+    : [];
+  if (!paragraphs.length) throw new AIError("The model returned no paragraphs.");
+  return {
+    title: safeString(data?.title, 160) || "Your words, in one article",
+    subtitle: safeString(data?.subtitle, 200),
+    paragraphs,
+    minutes: clamp(Number(data?.minutes) || 2, 1, 20)
+  };
+}
+
 function normalizeCriteria(raw, defaults) {
   const rawList = Array.isArray(raw) ? raw : [];
   return defaults.map((name, index) => {
@@ -499,6 +535,7 @@ module.exports = {
   aiProviderInfo,
   callGemini,
   generateReading,
+  generateReadingFromWords,
   evaluateWriting,
   evaluateSpeaking,
   generateListening,

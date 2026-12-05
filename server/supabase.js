@@ -324,6 +324,51 @@ async function upsertDocuments(accessToken, userId, documents) {
   return { written: rows.length };
 }
 
+/**
+ * Fetch every row whose data_key starts with a prefix.
+ *
+ * Used by the feedback inbox: RLS decides what comes back, so a normal user
+ * only sees their own submissions while the admin sees everybody's.
+ */
+async function fetchDocumentsByPrefix(accessToken, prefix) {
+  let payload;
+  try {
+    payload = await rawRequest(`/rest/v1/${TABLE}`, {
+      token: accessToken,
+      search: {
+        select: "data_key,payload,updated_at,user_id",
+        data_key: `like.${prefix}*`,
+        order: "updated_at.desc"
+      }
+    });
+  } catch (error) {
+    const { message, code } = friendlyDataMessage(error.status, error.detail);
+    throw new SupabaseError(message, { status: error.status, code });
+  }
+  if (!Array.isArray(payload)) return [];
+  return payload.map((row) => ({
+    key: row.data_key,
+    userId: row.user_id,
+    payload: row.payload && typeof row.payload === "object" ? row.payload : {},
+    updatedAt: row.updated_at || null
+  }));
+}
+
+/** Delete one document by key (admin cleanup, feedback retraction). */
+async function deleteDocument(accessToken, userId, key) {
+  try {
+    await rawRequest(`/rest/v1/${TABLE}`, {
+      method: "DELETE",
+      token: accessToken,
+      search: { user_id: `eq.${userId}`, data_key: `eq.${key}` }
+    });
+  } catch (error) {
+    const { message, code } = friendlyDataMessage(error.status, error.detail);
+    throw new SupabaseError(message, { status: error.status, code });
+  }
+  return { deleted: true };
+}
+
 module.exports = {
   SupabaseError,
   configured,
@@ -334,6 +379,8 @@ module.exports = {
   getUser,
   updateUser,
   fetchDocuments,
+  fetchDocumentsByPrefix,
+  deleteDocument,
   upsertDocuments,
   TABLE
 };
